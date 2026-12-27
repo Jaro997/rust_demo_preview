@@ -10,6 +10,8 @@ pub(crate) const TERRAIN_METADATA: &str = "terrain/metadata.json";
 pub(crate) const TERRAIN_HEIGHTS: &str = "terrain/heights.bin";
 /// Terrain surface entry.
 pub(crate) const TERRAIN_SURFACE: &str = "terrain/surface.png";
+/// Terrain ground entry, which an archive can lack.
+pub(crate) const TERRAIN_GROUND: &str = "terrain/ground.bin";
 /// Timeline shard prefix; the shard index follows in `{:06}` form.
 pub(crate) const EVENTS: &str = "events";
 /// Chat shard prefix; the shard index follows in `{:06}` form.

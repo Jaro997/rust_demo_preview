@@ -61,7 +61,7 @@ export function entity(key = '1:0', prefab = wall, position: Vec3 = [1, 2, 3]): 
 }
 
 export function snapshot(entities: EntityState[]): Snapshot {
-  return { tMs: 0, afterSeq: 0, entities, endpoints: [], chat: [], activity: [] };
+  return { tMs: 0, afterSeq: 0, entities, endpoints: [], chat: [], activity: [], signals: [] };
 }
 
 export const tick = (): Promise<void> => new Promise(resolve => setImmediate(resolve));

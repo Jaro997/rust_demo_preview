@@ -1,38 +1,13 @@
 import type { InventoryContainer, InventoryItem, Vec3 } from './replay/types.ts';
 import { MAX_COLLECTION } from './replay/limits.ts';
+import { clanColor } from './clanColors.ts';
+import { realClanId } from './clans.ts';
 
-/** Parse a camera coordinate field: blank text yields NaN so the caller leaves
- * the camera unchanged. */
-export function parseCoordinate(text: string): number {
-  const trimmed = text.trim();
-  return trimmed === '' ? NaN : Number(trimmed);
-}
+export { NO_CLAN_ID, realClanId } from './clans.ts';
 
 /** True when every component is a finite number; null components are unknown. */
 export function isKnownVec3(value: readonly (number | null)[] | null | undefined): value is Vec3 {
   return Array.isArray(value) && value.length === 3 && value.every(component => typeof component === 'number' && Number.isFinite(component));
-}
-
-/** Renderer-space position as "x .. · y .. · z .." (camera readouts, search hits). */
-export function formatVec3(position: readonly [number, number, number]): string {
-  return `x ${position[0].toFixed(2)} · y ${position[1].toFixed(2)} · z ${position[2].toFixed(2)}`;
-}
-
-// Readout element -> its text span. The camera readout updates every frame, so
-// the span is looked up once and again only after React replaces it.
-const readoutSpans = new WeakMap<HTMLElement, Element>();
-
-/** Write the camera readout text into the React-owned `.cam-readout-text` span.
- * A missing span falls back to the readout element itself. Writes only changed
- * text. */
-export function setCameraReadoutText(readout: HTMLElement | null, text: string): void {
-  if (!readout) return;
-  let target = readoutSpans.get(readout);
-  if (!target || !readout.contains(target)) {
-    target = readout.querySelector('.cam-readout-text') ?? readout;
-    readoutSpans.set(readout, target);
-  }
-  if (target.textContent !== text) target.textContent = text;
 }
 
 /** M:SS without a milliseconds part (e.g. 501000 → "8:21"). */
@@ -40,12 +15,45 @@ export function timeLabel(ms: number): string {
   return `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
 }
 
-export type TimeMode = 'seconds' | 'mmss';
+/** Time as "12:34", or as plain seconds when the page counts in seconds. `exact` adds the
+ * milliseconds: "0:27.433". */
+export function clockLabel(ms: number, seconds: boolean, exact = false): string {
+  const rest = exact ? `.${String(Math.floor(ms) % 1000).padStart(3, '0')}` : '';
+  return seconds ? `${Math.floor(ms / 1000)}${rest}s` : `${timeLabel(ms)}${rest}`;
+}
 
-/** Clock formatting shared by the playbar and the seeking status line. */
-export function formatMs(ms: number, mode: TimeMode): string {
-  if (mode === 'seconds') return `${Math.floor(ms / 1000)}s`;
-  return timeLabel(ms);
+/** Time of day in the game: "16:26". Two digits for the hour, so it does not look like a
+ * time of the demo. */
+export function dayLabel(dayMs: number): string {
+  const minutes = Math.floor(dayMs / 60_000) % 1440;
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+/** Drawn pictures per second, and with made pictures between them also those on the screen. */
+export function fpsText({ fps, shownFps }: { fps: number; shownFps: number }): string {
+  const shown = Math.round(shownFps), drawn = Math.round(fps);
+  return shown > drawn ? `${drawn} FPS (${shown} shown)` : `${drawn} FPS`;
+}
+
+/** Position as the game counts it, with one decimal. The renderer turns X around. */
+export function positionTexts([x, y, z]: readonly [number, number, number]): [string, string, string] {
+  const text = (value: number): string => value.toFixed(1).replace(/^-(0\.0)$/, '$1');
+  return [text(-x), text(y), text(z)];
+}
+
+/** Read a typed position: three numbers with spaces, commas, or the letters
+ * x, y, and z between them. Null when it is no position. */
+export function parsePosition(text: string): [number, number, number] | null {
+  const parts = text.split(/[\sxyz,;·:=()]+/i).filter(part => part !== '').map(Number);
+  return parts.length === 3 && parts.every(Number.isFinite) ? [parts[0]!, parts[1]!, parts[2]!] : null;
+}
+
+/** Read a typed time: "12:34" or plain seconds, both also with milliseconds such as
+ * "0:27.433". Null when it is no time. */
+export function parseTime(text: string): number | null {
+  const match = /^\s*(?:(\d{1,4}):)?(\d{1,5})(?:[.,](\d{1,3}))?\s*s?\s*$/.exec(text);
+  if (!match) return null;
+  return (Number(match[1] ?? 0) * 60 + Number(match[2])) * 1000 + Number((match[3] ?? '').padEnd(3, '0'));
 }
 
 export interface DownloadHost {
@@ -82,43 +90,45 @@ export function createDownloadHost(): DownloadHost {
   };
 }
 
-/** Kenneth L. Kelly's 22 colors of maximum contrast (Color Eng. 3, 26, 1965). */
-export const CLAN_PALETTE = [
-  0xf2f3f4, 0x222222, 0xf3c300, 0x875692, 0xf38400, 0xa1caf1, 0xbe0032, 0xc2b280,
-  0x00d2c4, 0x008856, 0xe68fac, 0x0067a5, 0xf99379, 0x604e97, 0xf6a600, 0xb3446c,
-  0xdcd300, 0x882d17, 0x8db600, 0x654522, 0xe25822, 0x2b3d26,
-] as const;
-
 export const NO_CLAN_COLOR = 0x9aa0a6;
-
-/** Recorded clan id that means "no clan". */
-export const NO_CLAN_ID = '0';
-/** Group key and display marker for rows with no clan. */
-export const NO_CLAN_KEY = '—';
-/** Roster focus value that collapses every clan group. */
-export const ROSTER_FOCUS_NONE = '__none__';
-
-/** The recorded clan id, or null when the row has no real clan. */
-export function realClanId(clanId: string | null | undefined): string | null {
-  return clanId && clanId !== NO_CLAN_ID ? clanId : null;
-}
 
 /** Distance-control defaults and shared ceiling, in metres. */
 export const DISTANCE_DEFAULTS: { full: number; label: number; decor: number; max: number } = { full: 100, label: 500, decor: 800, max: 2000 };
 
-export function clanColorIndex(clanId: string): number {
-  let hash = 0;
-  for (let i = 0; i < clanId.length; i++) hash = (hash * 31 + clanId.charCodeAt(i)) >>> 0;
-  return hash % CLAN_PALETTE.length;
-}
-
 export function clanColorHex(clanId: string | null): number {
   const id = realClanId(clanId);
-  return id === null ? NO_CLAN_COLOR : CLAN_PALETTE[clanColorIndex(id)];
+  return id === null ? NO_CLAN_COLOR : clanColor(id);
 }
 
 export function clanColorCss(clanId: string | null): string {
   return `#${clanColorHex(clanId).toString(16).padStart(6, '0')}`;
+}
+
+/** Dark panel behind the marks of the timeline, and the least contrast of a mark. */
+const MARK_BACKGROUND = 0x0d0f12, MARK_CONTRAST = 3;
+
+/** Relative luminance of a colour (WCAG). */
+function luminance(color: number): number {
+  const channel = (shift: number): number => {
+    const value = (color >> shift & 255) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
+}
+
+/** Contrast of a mark with the panel behind it. */
+export function markContrast(color: number): number { return (luminance(color) + 0.05) / (luminance(MARK_BACKGROUND) + 0.05); }
+
+/** Clan colour of a thin mark. Dark colours get lighter and keep their hue. */
+export function clanMarkColor(clanId: string | null): number {
+  const color = clanColorHex(clanId);
+  const lighter = (share: number): number => [16, 8, 0].reduce((sum, shift) => {
+    const value = color >> shift & 255;
+    return sum | Math.round(value + (255 - value) * share) << shift;
+  }, 0);
+  let share = 0;
+  while (markContrast(lighter(share)) < MARK_CONTRAST) share += 0.05;
+  return lighter(share);
 }
 
 /** Slot ordering for icon grids: recorded slot first, overflow fills gaps. */

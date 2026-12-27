@@ -5,11 +5,16 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { applyModelAlpha } from './materialAlpha.ts';
 import { applyModelFixes } from './modelFixes.ts';
 import { checkLocalCatalog, mergeCatalogs } from './localCatalog.ts';
-import { LocalModels } from './localModels.ts';
+import { LocalModels, type FileSource, type ShellModel } from './localModels.ts';
 import { setDrawOrder } from './drawOrder.ts';
+import { FileStream, noLongerNeeded } from './fileStream.ts';
 import { LOAD_PRIORITY, LoadQueue, type LoadPriority } from './loadQueue.ts';
-import { drawnTriangles, flattenModel, modelParts, type ModelLevel } from './modelParts.ts';
+import { drawnTriangles, flatGroup, flattenModel, modelParts, type ModelLevel } from './modelParts.ts';
+import { isSkin, skinnedModel, splitSkin, type SkinMaterials } from './skins.ts';
 import { SharedResources, type ImageParser, type ResourceLease } from './sharedResources.ts';
+import type { PrefabScene } from './world/sceneFile.ts';
+import { shellSample } from './world/shell.ts';
+import type { DoorMotion } from './doors.ts';
 import type { Vec3 } from '../replay/types.ts';
 import { RENDER_CATEGORIES, type RenderCategory } from '../viewTypes.ts';
 
@@ -70,6 +75,10 @@ export interface ModelAsset {
   readonly local?: string;
 }
 
+/** Start of the key of a model that the installed game has and no catalog lists.
+ * The name in the game follows. */
+export const GAME_MODEL = 'game:';
+
 /** Axis-aligned bounds in the GLB root frame, in metres. */
 export interface Bounds {
   readonly min: Vec3;
@@ -121,6 +130,9 @@ export interface AssetHandle {
   /** Detail levels, finest first. Every part has a geometry for each of them. A
    * model without reduced meshes has one level with an error of zero. */
   readonly levels: readonly ModelLevel[];
+  /** The model was asked for with a skin that the game files do not have, so it
+   * shows its usual look. */
+  readonly skinMissing?: boolean;
   release(): void;
 }
 
@@ -282,7 +294,11 @@ function findAsset(catalog: AssetCatalog, prefabId: number, grade: number | null
   for (const token of [skinToken, gradeToken, building ? 'twig' : undefined, 'default']) {
     if (!token) continue;
     const binding = catalog.bindings[`${prefabId}:${token}`];
-    if (binding) return token === exact ? binding : { ...binding, fallback: token };
+    if (!binding) continue;
+    // The game shows any other skin with new materials on the same model. A building
+    // part has a grade, and its skins are models of their own.
+    if (grade === null && skinId !== '0' && token !== skinToken && catalog.models[binding.model].local) return { ...binding, model: skinnedModel(binding.model, skinId) };
+    return token === exact ? binding : { ...binding, fallback: token };
   }
   return undefined;
 }
@@ -344,16 +360,25 @@ export function drawnBounds(root: THREE.Object3D): THREE.Box3 {
   return bounds;
 }
 
+/** The share of a model in pooled resources. */
+interface ModelLease {
+  /** The geometry belongs to another model, which this one holds. */
+  readonly sharedGeometry?: boolean;
+  release(): void;
+}
+
 /** Free a model's own geometry and its share of the pooled materials and images. */
-function disposeModel(root: THREE.Object3D | undefined, lease: { release(): void } | undefined): void {
-  if (root) for (const geometry of resources(root).geometries) geometry.dispose();
+function disposeModel(root: THREE.Object3D | undefined, lease: ModelLease | undefined): void {
+  if (root && !lease?.sharedGeometry) for (const geometry of resources(root).geometries) geometry.dispose();
   lease?.release();
 }
 
 /** What a finished load adds to an entry. */
-type LoadedEntry = Required<Pick<Entry, 'root' | 'lease' | 'bounds' | 'levels' | 'decodedBytes'>>;
+type LoadedEntry = Required<Pick<Entry, 'root' | 'lease' | 'bounds' | 'levels' | 'decodedBytes'>> & Pick<Entry, 'skinMissing'>;
 
 interface Entry {
+  /** How urgently it loads. A step that starts later must know what was asked meanwhile. */
+  priority: LoadPriority;
   readonly model: ModelAsset;
   refs: number;
   /** One of `refs` belongs to `prepare`: until the first use, or for good. */
@@ -361,7 +386,8 @@ interface Entry {
   promise?: Promise<THREE.Group>;
   root?: THREE.Group;
   /** Its share of the pooled materials. */
-  lease?: { release(): void };
+  lease?: ModelLease;
+  skinMissing?: boolean;
   bounds?: Bounds;
   levels: readonly ModelLevel[];
   decodedBytes: number;
@@ -378,14 +404,21 @@ interface Entry {
  */
 export class AssetLibrary {
   private readonly catalog: AssetCatalog;
+  /** The launcher reads models from an installed game. */
+  private readonly installed: boolean;
   private readonly baseUrl: URL;
   private readonly maxIdleBytes: number;
-  /** Called with every model that has loaded, before anything shows it. */
-  onLoaded?: (root: THREE.Group) => void;
+  /** Called with every model that has loaded. Nothing shows it before the result has
+   * resolved. */
+  onLoaded?: (root: THREE.Group) => Promise<void> | undefined | void;
+  /** The same for every texture of the installed game. */
+  onTexture?: (texture: THREE.Texture, priority: LoadPriority) => Promise<void> | undefined | void;
   private readonly draco = new DRACOLoader();
   private readonly manager = new THREE.LoadingManager();
   private readonly shared = new SharedResources();
   private readonly local: LocalModels;
+  /** Undefined without the game, and where there are no workers. */
+  private readonly stream?: FileStream;
   private readonly requests = new AbortController();
   private readonly entries = new Map<string, Entry>();
   private readonly idle = new Set<string>();
@@ -398,10 +431,15 @@ export class AssetLibrary {
 
   constructor(catalog: AssetCatalog, baseUrl = new URL('assets/', document.baseURI), maxIdleBytes = 128 * 1024 * 1024, changed: () => void = () => {}) {
     this.catalog = catalog;
-    this.local = new LocalModels(new URL('../local/', baseUrl), {
-      fetch: (url, maximum, priority) => this.queue.run(url.href, priority, () => readBounded(url, maximum, this.requests.signal)),
+    this.installed = Object.values(catalog.models).some(model => model.local);
+    const localUrl = new URL('../local/', baseUrl);
+    const single: FileSource = {
+      fetch: (url, maximum, priority, needed) => this.queue.run(url.href, priority, () =>
+        needed?.() === false ? Promise.reject(noLongerNeeded(url)) : readBounded(url, maximum, this.requests.signal)),
       raise: (url, priority) => { this.queue.raise(url.href, priority); },
-    }, changed);
+    };
+    if (this.installed && typeof Worker !== 'undefined') this.stream = new FileStream(localUrl, new Worker(new URL('./fileStream.worker.ts', import.meta.url), { type: 'module' }), single);
+    this.local = new LocalModels(localUrl, this.stream ?? single, changed, (texture, priority) => this.onTexture?.(texture, priority));
     this.baseUrl = baseUrl;
     this.maxIdleBytes = maxIdleBytes;
     this.manager.setURLModifier(value => {
@@ -413,6 +451,16 @@ export class AssetLibrary {
     this.draco.setDecoderPath(DRACO_DECODER_CONFIG);
     this.draco.setWorkerLimit(2);
   }
+
+  /** Sides of the game's textures against the usual ones. Those of the materials in
+   * `shown` change first. Settles when all have changed. */
+  setTextureShare(share: number, shown?: ReadonlySet<THREE.Material>): Promise<void> { return this.local.setTextureShare(share, shown); }
+
+  /** Load what the graphics card has lost and nothing else holds. */
+  restore(): Promise<void> { return this.local.restore(); }
+
+  /** The files of the installed game, or null without one. */
+  get game(): LocalModels | null { return this.installed ? this.local : null; }
 
   /** A loader for one model, so the model's pooled images belong to its lease. */
   private loaderFor(lease: ResourceLease): GLTFLoader {
@@ -431,7 +479,7 @@ export class AssetLibrary {
    * or with `keep` for the life of the library. A failure is not reported: the
    * first use tries again. */
   prepare(key: string, priority: LoadPriority, keep = false): void {
-    if (this.disposed || !Object.hasOwn(this.catalog.models, key)) return;
+    if (this.disposed || !this.modelOf(key)) return;
     const reserved = keep ? 'always' : 'first-use';
     let entry = this.entries.get(key);
     if (entry?.reserved) {
@@ -485,12 +533,12 @@ export class AssetLibrary {
 
   async acquire(key: string, priority: LoadPriority = LOAD_PRIORITY.shown): Promise<AssetHandle> {
     if (this.disposed) throw new Error('asset library is disposed');
-    if (!Object.hasOwn(this.catalog.models, key)) throw new Error(`unknown model: ${key}`);
+    if (!this.modelOf(key)) throw new Error(`unknown model: ${key}`);
+    if (priority <= LOAD_PRIORITY.decor && this.isWall(key)) priority = Math.min(priority, LOAD_PRIORITY.walls) as LoadPriority;
     const entry = this.use(key, priority);
     this.used(key, entry);
     if (entry.root) return this.hold(key, entry, entry.root);
-    this.queue.raise(key, priority);
-    if (entry.model.local) this.local.raise(entry.model.local, priority);
+    this.raise(key, priority);
     const promise = entry.promise;
     if (!promise) throw new Error('asset load canceled');
     const root = await promise;
@@ -498,15 +546,82 @@ export class AssetLibrary {
     return this.hold(key, entry, root);
   }
 
+  /** Is this a part of a building, a door, or a wall around a base? */
+  private isWall(key: string): boolean {
+    return this.modelOf(splitSkin(key).model)?.local?.startsWith('assets/prefabs/building') === true;
+  }
+
+  /** Make a loading model at least this urgent. */
+  private raise(key: string, priority: LoadPriority): void {
+    const { model, skinId } = splitSkin(key);
+    for (const name of skinId ? [key, model] : [key]) {
+      const entry = this.entries.get(name);
+      if (entry && entry.priority > priority) entry.priority = priority;
+    }
+    this.queue.raise(model, priority);
+    if (skinId) {
+      this.local.raise(key, priority);
+      this.local.raiseSkin(skinId, priority);
+    }
+    const local = this.modelOf(model)?.local;
+    if (local) this.local.raise(local, priority);
+  }
+
+  /** The materials that an item shows with a skin, for a model that the caller draws
+   * itself, such as clothes on a body or a weapon in a hand. `materialIds` are the GUIDs
+   * of the game's materials on that model, for example `materialIds` of a local model.
+   * Set what comes back on any kind of mesh, and call `release` when it is gone.
+   * Undefined without the game, and for a skin that its files do not have: keep the
+   * usual look then. */
+  async skinMaterials(skinId: string, materialIds: readonly string[], priority: LoadPriority = LOAD_PRIORITY.shown): Promise<SkinMaterials | undefined> {
+    if (!this.installed || this.disposed || !isSkin(skinId)) return undefined;
+    const skin = await this.local.skinMaterials(skinId, materialIds, priority);
+    if (!this.disposed) return skin;
+    skin?.release();
+    return undefined;
+  }
+
+  localName(key: string): string | undefined {
+    return this.installed ? this.modelOf(splitSkin(key).model)?.local : undefined;
+  }
+
+  motion(path: string): Promise<DoorMotion> | undefined {
+    return this.installed && !this.disposed ? this.local.motion(path, LOAD_PRIORITY.walls) : undefined;
+  }
+
+  /** What a map prefab consists of, or undefined when the game is not installed. */
+  prefabScene(prefabId: number): Promise<PrefabScene> | undefined {
+    return this.installed && !this.disposed ? this.local.prefabScene(prefabId, LOAD_PRIORITY.decor) : undefined;
+  }
+
+  /** The coarse stand-in of a large prefab, which is not kept in the cache. */
+  async shell(name: string, finest: number): Promise<ShellModel> {
+    const model = await this.local.shell(name, finest, LOAD_PRIORITY.decor);
+    await this.onLoaded?.(shellSample(model));
+    return model;
+  }
+
+  /** A model of the catalog, or one that only the installed game knows. */
+  private modelOf(key: string): ModelAsset | undefined {
+    const { model, skinId } = splitSkin(key);
+    if (skinId) {
+      const plain = this.modelOf(model);
+      return plain?.local ? { ...plain, bytes: 0 } : undefined;
+    }
+    if (Object.hasOwn(this.catalog.models, key)) return this.catalog.models[key];
+    if (!this.installed || !key.startsWith(GAME_MODEL)) return undefined;
+    return { url: '', bytes: 0, sha256: '', correction: 'none', local: key.slice(GAME_MODEL.length) };
+  }
+
   /** Count one more user of a model. The first one starts its load. */
   private use(key: string, priority: LoadPriority): Entry {
     let entry = this.entries.get(key);
     if (!entry) {
-      const model = this.catalog.models[key];
-      entry = { model, refs: 0, levels: [], decodedBytes: 0 };
+      const model = this.modelOf(key)!;
+      entry = { priority, model, refs: 0, levels: [], decodedBytes: 0 };
       this.entries.set(key, entry);
       this.encodedBytes += model.bytes;
-      entry.promise = this.load(key, model, entry, priority);
+      entry.promise = this.load(key, model, entry);
     } else if (this.idle.delete(key)) this.idleDecodedBytes -= entry.decodedBytes;
     entry.refs++;
     return entry;
@@ -516,7 +631,7 @@ export class AssetLibrary {
     const bounds = entry.bounds;
     if (!bounds) throw new Error('asset bounds are missing');
     let released = false;
-    return { scene: root, model: entry.model, bounds, levels: entry.levels, release: () => {
+    return { scene: root, model: entry.model, bounds, levels: entry.levels, ...(entry.skinMissing && { skinMissing: true }), release: () => {
       if (released) return;
       released = true;
       this.drop(key, entry);
@@ -525,6 +640,7 @@ export class AssetLibrary {
 
   /** Count one user less. The last one leaves the model in the idle cache. */
   private drop(key: string, entry: Entry): void {
+    if (this.disposed) return;
     // A model that is still loading becomes idle once its load has ended.
     if (--entry.refs !== 0 || this.entries.get(key) !== entry || !entry.root) return;
     if (this.maxIdleBytes === 0 || entry.decodedBytes > this.maxIdleBytes) {
@@ -554,20 +670,23 @@ export class AssetLibrary {
     }
   }
 
-  private async load(key: string, model: ModelAsset, entry: Entry, priority: LoadPriority): Promise<THREE.Group> {
+  private async load(key: string, model: ModelAsset, entry: Entry): Promise<THREE.Group> {
     this.pending++;
     try {
-      const loaded = await this.loadLocal(model, priority) ?? await this.loadDownloaded(key, model, priority);
+      const { model: plain, skinId } = splitSkin(key);
+      const loaded = skinId ? await this.loadSkinned(key, plain, skinId, entry)
+        : await this.loadLocal(model, entry.priority) ?? await this.loadDownloaded(key, model, entry.priority);
+      const prepared = this.disposed ? undefined : this.onLoaded?.(loaded.root);
+      if (prepared) await prepared;
       if (this.disposed) {
         disposeModel(loaded.root, loaded.lease);
         throw new Error('asset load canceled');
       }
-      modelParts(loaded.root, 'none').parts.forEach((part, index) => {
+      if (!skinId) modelParts(loaded.root, 'none').parts.forEach((part, index) => {
         for (const geometry of part.levels) setDrawOrder(geometry, `${key}#${index}`);
       });
       Object.assign(entry, loaded);
       this.decodedBytes += loaded.decodedBytes;
-      this.onLoaded?.(loaded.root);
       // Everyone who asked for the model has given up meanwhile.
       if (entry.refs === 0) { entry.refs = 1; this.drop(key, entry); }
       return loaded.root;
@@ -593,6 +712,33 @@ export class AssetLibrary {
     } catch (error) {
       if (model.url === '' || this.disposed) throw error;
       return undefined;
+    }
+  }
+
+  /** A model with other materials. It shares the geometry of the plain one, which it
+   * holds, and is that one where the game files do not have the skin. */
+  private async loadSkinned(key: string, plain: string, skinId: string, entry: Entry): Promise<LoadedEntry> {
+    const skin = await this.local.skin(skinId, entry.priority);
+    const other = skin?.redirect?.entity;
+    const own = (): Promise<AssetHandle> => this.acquire(plain, entry.priority);
+    const handle = other ? await this.acquire(`${GAME_MODEL}${other.replace(/\.prefab$/, '')}`, entry.priority).catch(own) : await own();
+    const { scene, bounds, levels } = handle;
+    // Counted once more: an idle skin also keeps the plain model from going.
+    const decodedBytes = this.entries.get(plain)?.decodedBytes ?? 0;
+    const same = { root: scene, lease: { sharedGeometry: true, release: () => { handle.release(); } }, bounds, levels, decodedBytes };
+    if (other) return same;
+    try {
+      const { parts } = modelParts(scene, 'none');
+      const dressed = skin && await this.local.skinMaterials(skinId, parts.map(part => part.materialId ?? ''), entry.priority, key);
+      if (!dressed) return { ...same, skinMissing: true };
+      const root = flatGroup(parts.flatMap((part, index) => {
+        const material = dressed.materials[index];
+        return material === null ? [] : [material ? { ...part, material } : part];
+      }));
+      const release = (): void => { dressed.release(); handle.release(); };
+      return { ...same, root, lease: { sharedGeometry: true, release }, decodedBytes: decodedBytes + dressed.bytes };
+    } catch {
+      return { ...same, skinMissing: true };
     }
   }
 
@@ -634,6 +780,7 @@ export class AssetLibrary {
     if (this.disposed) return;
     this.disposed = true;
     this.requests.abort();
+    this.stream?.dispose();
     for (const entry of this.entries.values()) disposeModel(entry.root, entry.lease);
     this.entries.clear();
     this.idle.clear();

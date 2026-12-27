@@ -17,6 +17,20 @@ export const MAX_PLAYER_CATALOG_BYTES = 64 * 1024 * 1024;
 export const MAX_TERRAIN_SURFACE = 8192;
 /** Largest accepted heightfield side in terrain metadata. */
 export const MAX_TERRAIN_HEIGHT_SIDE = 4096;
+/** Largest accepted world size in metres. */
+export const MAX_WORLD_SIZE = 100_000;
+/** Largest accepted height side of the ground part. */
+export const MAX_GROUND_HEIGHT_SIDE = 2049;
+/** Largest accepted side of the ground weights. */
+export const MAX_GROUND_SPLAT_SIDE = 2048;
+/** Largest accepted side of the biome weights of the ground part. */
+export const MAX_GROUND_BIOME_SIDE = 512;
+/** Largest accepted side of the water grid of the ground part. */
+export const MAX_GROUND_WATER_SIDE = 1025;
+/** Largest accepted number of paths in the ground part. */
+export const MAX_GROUND_PATHS = 4096;
+/** Largest accepted number of path nodes in the ground part. */
+export const MAX_GROUND_NODES = 200_000;
 /** Largest accepted compact size of manifest.json. */
 export const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
 /** Largest accepted compressed replay file size. */
@@ -41,6 +55,9 @@ export const CHUNK_SPAN_MS = 5_000;
 export const CHECKPOINT_INTERVAL_MS = 30_000;
 /** Largest accepted entry path length in bytes. */
 export const MAX_ENTRY_PATH_BYTES = 128;
+/** Chat lines and player events that one state carries. This is not a format limit,
+ * so limits.rs does not hold it. */
+export const LOG_WINDOW = 100;
 /** ZIP central-directory read cap of the archive reader. This is not a format
  * limit, so limits.rs does not hold it. */
 export const ZIP_METADATA_BYTES = 16 * 1024 * 1024;

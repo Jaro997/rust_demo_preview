@@ -1,0 +1,62 @@
+/* ---------------------- play bar ---------------------- */
+
+.playbar {
+  /* From the parts of the bar down to the edge of the screen. */
+  --below: calc(var(--edge) + 7px);
+  position: fixed;
+  z-index: 10;
+  left: var(--edge);
+  right: var(--edge);
+  bottom: var(--edge);
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+}
+/* The bar and its parts also take the clicks beside and below them, up to the edge of the
+ * screen, so a quick hand cannot miss them. */
+.playbar::before { content: ""; position: absolute; z-index: -1; inset: -1px calc(-1px - var(--edge)) calc(-1px - var(--edge)); }
+.playbar button,
+.playbar .sound { position: relative; }
+.playbar button::before { content: ""; position: absolute; inset: -6px -4px calc(-1 * var(--below)); }
+.playbar > button:first-child::before { left: calc(-7px - var(--edge)); }
+.playbar > button:last-child::before { right: calc(-7px - var(--edge)); }
+
+.btn-play { flex: none; width: 34px; height: 30px; display: flex; align-items: center; justify-content: center; color: var(--ink); background: var(--fill); }
+.btn-play:hover:not(:disabled) { background: #fff; }
+.btn-play:disabled { background: var(--track); }
+
+.clock { flex: none; width: 150px; height: 30px; padding: 0 4px; overflow: visible; font-family: var(--mono); text-align: left; white-space: pre; color: var(--text-dim); }
+.clock b { font-weight: 400; color: var(--text); }
+.clock:hover:not(:disabled) b { text-decoration: underline; text-underline-offset: 3px; }
+.clock-edit { flex: none; width: 150px; display: flex; gap: 4px; }
+.clock-edit input[type="text"] { width: 90px; height: 28px; padding: 0 5px; font-family: var(--mono); border-color: var(--line); }
+.clock-form { flex: 1; min-width: 0; height: 28px; font-family: var(--mono); font-size: 12px; white-space: nowrap; color: var(--text-dim); border: 1px solid var(--line); }
+.clock-form:hover { color: var(--text); border-color: var(--fill); }
+
+/* From the top: a lane of 14 px, a gap of 3, the track of 6, a gap of 3, a lane of 8. */
+.track { position: relative; flex: 1; height: 34px; margin: 0 6px; cursor: pointer; touch-action: none; outline-offset: 3px; }
+.track::before { content: ""; position: absolute; inset: -4px -6px calc(-5px - var(--edge)); }
+.explosions,
+.deaths { position: absolute; top: 0; left: 0; right: 0; height: 14px; }
+.explosions { color: #c98a4b; opacity: 0.5; }
+.deaths { color: var(--fill); }
+.explosions svg,
+.deaths svg { display: block; }
+.track-bar { position: absolute; top: 17px; left: 0; right: 0; height: 6px; background: var(--line); }
+.track-bar > div { height: 100%; background: var(--fill); }
+.track-marks { position: absolute; top: 26px; left: 0; overflow: visible; color: var(--fill); }
+.track-playhead { position: absolute; top: 14px; width: 6px; height: 12px; margin-left: -3px; background: var(--fill); outline: 2px solid var(--ink); }
+.track-tip { position: absolute; bottom: calc(100% + 9px); transform: translateX(-50%); padding: 2px 7px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: pre; background: var(--panel); border: 1px solid var(--line); pointer-events: none; }
+
+.bar-btn { flex: none; width: 46px; height: 30px; display: flex; align-items: center; justify-content: center; color: var(--text-dim); border: 1px solid var(--line); }
+.bar-btn:hover:not(:disabled) { color: var(--text); border-color: var(--fill); background: var(--hover); }
+.bar-btn:disabled { color: var(--text-dimmer); border-color: var(--line-soft); }
+.bar-btn.speed { font-family: var(--mono); font-size: 12px; }
+.bar-btn.slow { color: var(--fill); }
+.sound { flex: none; }
+.volume { position: absolute; right: 0; bottom: calc(100% + 10px); width: 180px; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px; }
+/* The way from the speaker to the slider. */
+.volume::after { content: ""; position: absolute; top: 100%; left: 0; right: 0; height: 12px; }
+.volume output { width: 24px; font-family: var(--mono); font-size: 12px; text-align: right; color: var(--text-dim); }

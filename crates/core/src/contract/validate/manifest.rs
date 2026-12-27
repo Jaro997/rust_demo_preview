@@ -334,11 +334,14 @@ fn validate_terrain_index(
         return Ok(0);
     };
     let mut total = 0_u64;
-    for (entry, path, records) in [
+    let entries = [
         (&terrain.metadata, "terrain/metadata.json", 1_u64),
         (&terrain.heights, "terrain/heights.bin", 0_u64),
         (&terrain.surface, "terrain/surface.png", 0_u64),
-    ] {
+    ];
+    let ground = terrain.ground.as_ref();
+    let ground = ground.map(|entry| (entry, "terrain/ground.bin", 0_u64));
+    for (entry, path, records) in entries.into_iter().chain(ground) {
         total = add_bytes(
             total,
             record_entry(&entry.path, entry.bytes, entry.records, path, seen)?,

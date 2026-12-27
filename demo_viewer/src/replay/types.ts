@@ -1,6 +1,8 @@
 // Version 1. Runtime input must be validated before these types are used.
 // See docs/replay-format.md for the full replay format.
-import type { SeekDelta } from './rowMirror.ts';
+import type { GroundData } from './groundTypes.ts';
+import type { Packed } from './listMirror.ts';
+import type { PatchDelta, RowPatch, SeekDelta } from './rowMirror.ts';
 import type { LiveDemoRef } from './source.ts';
 export type UInt64 = string;
 export type Int64 = string;
@@ -80,6 +82,13 @@ export interface StatModifier {
   duration: number | null;
 }
 
+/** Look of a character as the game packs it. The bits are not decoded. */
+export interface PlayerAppearance {
+  packed: UInt64;
+  extra: number;
+  cosmetics: number[];
+}
+
 export interface Components {
   network?: { prefabId: number | null; group: number | null };
   transform?: Transform;
@@ -87,7 +96,7 @@ export interface Components {
   flags?: { entity: number | null; player: number | null };
   skin?: { id: UInt64 };
   building?: { modelId: UInt64 | null; grade: number | null; beingDemolished: boolean | null };
-  player?: { steamId: UInt64 | null; name: string | null };
+  player?: { steamId: UInt64 | null; name: string | null; appearance?: PlayerAppearance | null };
   affiliation?: { clanId: Int64 | null; teamId: UInt64 | null };
   combat?: { state: number | null; health: number | null; maxHealth: number | null; maxHealthOverride: number | null };
   inventory?: { main: InventoryContainer | null; belt: InventoryContainer | null; wear: InventoryContainer | null };
@@ -113,6 +122,10 @@ export interface Components {
   equipment?: { mountedId: UInt64 | null; mountedEntity: EntityKey | null; underwear: number | null; respawnId: string | null };
   progression?: { bagCount: number | null; shelterCount: number | null; bbsCount: number | null };
   misc?: { mortarCooldown: number | null };
+  /** Time of the day in the game, in milliseconds since midnight. */
+  environment?: { dayMs: number };
+  /** The last emote that a player began. Its number is that of the game files. */
+  emote?: { id: number; startMs: number; /** End of a game of rock, paper, scissors. */ rps?: { tMs: number; hand: number; outcome: number } };
   lock?: { hasCode: boolean | null; hasGuestCode: boolean | null; hasAuth: boolean | null; hasGuestAuth: boolean | null };
   io?: { inputs: IOSlot[]; outputs: IOSlot[] };
   resource?: { stage: number | null; health: number | null };
@@ -261,6 +274,39 @@ export interface FxEvent extends EventBase {
   distanceOverride: number | null;
   sourceEntityId: UInt64 | null;
 }
+/** An `fx.event` for the page, with its place in the world. */
+export interface EffectEvent {
+  tMs: number;
+  seq: number;
+  /** Number of the effect prefab, the `prefabId` of an entity of it. */
+  prefabId: number;
+  /** Its path, for example `assets/prefabs/tools/c4/effects/c4_explosion.prefab`.
+   * Null for one that the replay catalog does not know; the game files know it by
+   * its number. */
+  prefab: string | null;
+  /** 0 for an effect at a place, 1 for a projectile that starts to fly, and
+   * `BROKEN` for an entity that breaks: the demo has no effect for it, and the game
+   * chooses one by its material. */
+  type: number;
+  /** World position in the axes of the game, as in a transform. Null when it is
+   * unknown, or when the entity that it belongs to has no known place. */
+  position: Vec3 | null;
+  /** World direction. For a projectile, its velocity in metres per second. */
+  normal: Vec3 | null;
+  /** Where a broken entity looked. `normal` is its upward direction then. */
+  ahead?: Vec3 | null;
+  scale: number | null;
+  number: number | null;
+  /** The entity that carries the effect. It may be gone by now. */
+  entity: EntityKey | null;
+  /** Place and direction on that entity, or null for an effect that no entity
+   * carries. */
+  local: { position: Vec3; normal: Vec3 | null } | null;
+  bone: number | null;
+  /** The entity that caused the effect, for example who shot. */
+  source: EntityKey | null;
+  sourceSteamId: UInt64 | null;
+}
 export interface ConvarEvent extends EventBase {
   kind: "convar.event";
   values: { name: string; value: string }[];
@@ -280,6 +326,19 @@ export interface SyncEvent extends EventBase {
   value: SyncValue;
   secondaryId: UInt64 | null;
 }
+/** Animation signal that an entity plays, for example an attack or a reload. It
+ * changes no component. */
+export interface SignalEvent extends EventBase {
+  kind: "signal.event";
+  /** Entity that plays the signal: a held weapon, a player, or an object. */
+  entity: EntityKey;
+  /** Number in the `BaseEntity.Signal` enum of the game; docs/dem-format.md lists them. */
+  signal: number;
+  /** Argument, for example the name of a gesture. */
+  text: string | null;
+  /** `entity` when it is a player, or the player that holds it. */
+  player: EntityKey | null;
+}
 export interface GroupEvent extends EventBase {
   kind: "group.event";
   targetId: UInt64;
@@ -296,7 +355,7 @@ export interface VoiceEvent extends EventBase {
   file: string | null;
   offset: number | null;
 }
-export type ReplayEvent = SpawnEvent | PatchEvent | RemoveEvent | ChatEvent | StatEvent | FxEvent | ConvarEvent | FlagsEvent | SyncEvent | GroupEvent | TokenEvent | VoiceEvent;
+export type ReplayEvent = SpawnEvent | PatchEvent | RemoveEvent | ChatEvent | StatEvent | FxEvent | ConvarEvent | FlagsEvent | SyncEvent | SignalEvent | GroupEvent | TokenEvent | VoiceEvent;
 
 /** One row of the `aux/activity` log, written by the exporter. The engine only
  * windows the rows; it does not derive them. */
@@ -330,19 +389,55 @@ export interface ReplayState {
   entities: RowMap<string, EntityState>;
   generations: RowMap<string, number>;
   sampleTimes: RowMap<string, number>;
-  /** The sample before the current one, of the same movement. */
-  previousSamples: RowMap<string, { tMs: number; transform: Transform }>;
   restored: boolean;
 }
 
+/** How pitch and yaw go over a movement: the step in degrees, and the speeds at both
+ * ends in degrees per millisecond. */
+export interface ViewCurve { readonly step: readonly [number, number]; readonly from: readonly [number, number]; readonly to: readonly [number, number] }
 /** One movement between two recorded poses. The speeds, in metres per millisecond,
  * shape the curve between them; without them it is a straight line. */
-export interface PoseEndpoint { entity: string; fromMs: number; toMs: number; from: Transform; to: Transform; fromVelocity?: Vec3; toVelocity?: Vec3 }
+export interface PoseEndpoint {
+  entity: string; fromMs: number; toMs: number; from: Transform; to: Transform; fromVelocity?: Vec3; toVelocity?: Vec3;
+  /** The view of a thing that stays upright. */
+  turn?: ViewCurve;
+  /** The view of a player who shoots without the kicks of the gun. It starts this many
+   * degrees from the recorded one. */
+  calm?: ViewCurve & { readonly start: readonly [number, number] };
+  /** Speed of a player over the ground at both ends, in metres per second, without the
+   * noise in the times of the samples. */
+  pace?: readonly [number, number];
+}
 /** Full-cursor playback reply for an open, an explicit seek, or an advance whose
  * client cursor the worker did not hold. */
-export interface Snapshot { tMs: number; afterSeq: number; entities: EntityState[]; chat: ChatEvent[]; endpoints: PoseEndpoint[]; activity: ActivityEvent[] }
+export interface Snapshot {
+  tMs: number;
+  afterSeq: number;
+  entities: EntityState[];
+  chat: ChatEvent[];
+  endpoints: PoseEndpoint[];
+  activity: ActivityEvent[];
+  /** Signals of the 5 s up to `tMs`, the oldest first. The page may already have
+   * some of them; `seq` tells. Their entities may be gone. */
+  signals: SignalEvent[];
+  /** Effects of the last 15 s up to `tMs`, the oldest first. */
+  effects?: EffectEvent[];
+}
 /** Incremental reply: final rows for touched entities plus removed keys. */
-export interface AdvanceDelta { tMs: number; afterSeq: number; changed: EntityState[]; removed: string[]; chat: ChatEvent[]; endpoints: PoseEndpoint[]; activity: ActivityEvent[] }
+export interface AdvanceDelta {
+  tMs: number;
+  afterSeq: number;
+  changed: EntityState[];
+  removed: string[];
+  chat: ChatEvent[];
+  endpoints: PoseEndpoint[];
+  activity: ActivityEvent[];
+  /** Signals after the previous time, up to `tMs`, the oldest first. Their
+   * entities may be gone. A long step gives only the newest ones. */
+  signals: SignalEvent[];
+  /** Effects after the previous time, up to `tMs`, the oldest first. */
+  effects?: EffectEvent[];
+}
 
 /** Worker-reported engine phase timings (timing mode). */
 export interface EngineTiming { reduceMs: number; chatMs: number; endpointsMs: number; checkpointMs: number; activityMs: number }
@@ -430,7 +525,11 @@ export interface Manifest {
   events: TimelineEntryIndex[];
   checkpoints: CheckpointIndex[];
   aux: { players: EntryIndex; chat: TimelineEntryIndex[]; stats: TimelineEntryIndex[]; activity: TimelineEntryIndex[] };
-  terrain: { metadata: EntryIndex; heights: EntryIndex; surface: EntryIndex } | null;
+  /** Archives from before the ground part do not have `ground`. */
+  terrain: { metadata: EntryIndex; heights: EntryIndex; surface: EntryIndex; ground?: EntryIndex } | null;
+  /** True when the activity rows hold every death. LiveArchive sets it; the
+   * manifest in a file does not have it. */
+  allDeaths?: boolean;
   /** Static map decor placements. */
   decor: DecorPlacement[];
   requiredAssets: { prefabId: number; grade: number | null; skinId: UInt64 | null; modelId: UInt64 | null }[];
@@ -443,7 +542,7 @@ export interface Manifest {
   };
 }
 
-export interface TerrainData { metadata: TerrainMetadata; heights: Float32Array; surface: Uint8Array }
+export interface TerrainData { metadata: TerrainMetadata; heights: Float32Array; surface: Uint8Array; ground?: GroundData | null }
 
 export interface ReplyTiming { engine: EngineTiming; archive: { coldDecodes: number; decodeMs: number } }
 
@@ -451,15 +550,12 @@ export type WorkerRequest =
   | { type: 'open'; file: Blob | LiveDemoRef; generation: number }
   | { type: 'seek'; tMs: number; generation: number }
   /** `afterSeq` is the cursor the client has applied. The worker falls back to a
-   * full seek when its own cursor differs, so a cancelled or superseded request
+   * full seek when its own cursor differs, so a superseded request
    * can never make the two cursors diverge. */
   | { type: 'advance'; tMs: number; afterSeq: number; generation: number; speed?: number }
   | { type: 'chat-log'; file: Blob | LiveDemoRef; generation: number }
   | { type: 'activity-log'; file: Blob | LiveDemoRef; generation: number }
   | { type: 'timing'; enabled: boolean }
-  /** Abort the active request and drop the queued one. Control message: it does
-   * not change the generation gate. */
-  | { type: 'cancel' }
   | { type: 'close' };
 
 /** What a row says about the appearance of its entity: prefab, building grade and
@@ -481,12 +577,15 @@ export type WorkerReply =
   /** Looks of decoded rows that the page may have to draw soon. */
   | { type: 'looks'; looks: EntityLook[] }
   | { type: 'early-bases'; rows: EarlyEntity[] }
+  /** The next player events of the whole demo, for the list and the timeline.
+   * `complete` tells that no more follow. */
+  | { type: 'activity-rows'; rows: ActivityEvent[]; complete: boolean }
   /** The first rows of the next `ready`, `snapshot`, or `advance` reply. The page
    * unpacks a large state in these parts, so it can draw in between. */
-  | { type: 'rows'; rows: EntityState[] }
+  | { type: 'rows'; rows: (EntityState | RowPatch)[] }
   /** State after a seek, as the change of the last state that the worker sent. */
-  | { type: 'snapshot'; generation: number; delta: SeekDelta; timing?: ReplyTiming }
-  | { type: 'advance'; generation: number; delta: AdvanceDelta; timing?: ReplyTiming }
+  | { type: 'snapshot'; generation: number; delta: Packed<SeekDelta>; timing?: ReplyTiming }
+  | { type: 'advance'; generation: number; delta: Packed<PatchDelta>; timing?: ReplyTiming }
   | { type: 'chat-log'; generation: number; text: string }
   | { type: 'chat-log-end'; generation: number }
   | { type: 'activity-log'; generation: number; text: string }

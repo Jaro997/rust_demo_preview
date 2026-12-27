@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 pub(crate) use self::container::{Block, Codec, Container};
 use self::container::{BlockReader, PackFault};
 use self::original::OriginalIndex;
-use super::export::{LiveReplay, LiveTerrain, VIEW_VERSION, ViewIndex};
+use super::export::{LiveReplay, LiveTerrain, ViewIndex};
 use super::{ArchiveError, PipelineError, ReplayError};
 use crate::contract::{Event, PlayerCatalogEntry};
 use crate::demo::{DemoScanner, Header, read_demo_bytes};
@@ -404,10 +404,14 @@ impl PackFile {
     /// True when the file has a replay that this program version can play.
     #[must_use]
     pub fn is_playable(&self) -> bool {
-        self.index
-            .view
-            .as_ref()
-            .is_some_and(|view| view.version == VIEW_VERSION)
+        self.index.view.as_ref().is_some_and(ViewIndex::is_readable)
+    }
+
+    /// True when the replay lists every death. An older file misses most deaths
+    /// after the first one of a player.
+    #[must_use]
+    pub fn lists_all_deaths(&self) -> bool {
+        self.index.view.as_ref().is_some_and(|view| view.all_deaths)
     }
 
     /// Timeline events of the replay.
@@ -456,6 +460,7 @@ impl PackFile {
                 .chain(view.states.iter().copied())
                 .chain(view.events.iter().copied())
                 .chain(view.terrain.into_iter().flatten())
+                .chain(view.ground)
                 .collect();
             parts
                 .into_par_iter()
@@ -582,7 +587,7 @@ impl PackFile {
         let Some(view) = &self.index.view else {
             return Err(self.fault("holds the recorded demo only; restore the demo to read it"));
         };
-        if view.version != VIEW_VERSION {
+        if !view.is_readable() {
             return Err(self.fault("needs a newer Rust Demo Preview"));
         }
         let bytes = self

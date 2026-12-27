@@ -386,3 +386,105 @@ fn a_position_source_change_bumps_the_segment_and_marks_a_discontinuity() {
         Some(PositionSource::EntityPosition)
     );
 }
+
+fn model_state(flags: i32) -> ModelStateComponent {
+    ModelStateComponent {
+        water_level: Req::null(),
+        look_dir: Req::null(),
+        flags: Req(Some(flags)),
+        pose_type: Req::null(),
+        velocity: Req::null(),
+        ladder_type: Req::null(),
+    }
+}
+
+fn model_state_observation(t_ms: u64, network: u64, flags: i32) -> crate::decode::Observation {
+    observation(
+        t_ms,
+        crate::decode::ObservationBody::ModelState {
+            network: std::num::NonZeroU64::new(network).expect("nonzero"),
+            state: model_state(flags),
+        },
+    )
+}
+
+/// Flags of the model states that the taken events set.
+fn set_flags(sink: &mut CollectSink) -> Vec<Option<i32>> {
+    let events = sink.take_events();
+    let patches = events.iter().map(|event| {
+        let Event::Patch(body) = event else {
+            panic!("expected patch, got {event:?}");
+        };
+        assert_eq!(
+            body.set.mask(),
+            crate::contract::ComponentName::ModelState.bit()
+        );
+        body.set.model_state.as_ref().expect("model state").flags.0
+    });
+    patches.collect()
+}
+
+#[test]
+fn a_model_state_rpc_patches_only_a_changed_state() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    normalizer
+        .observe(entity_observation(0, 1, player_parts(5, "Bob")), &mut sink)
+        .expect("spawn");
+    let _ = sink.take_events();
+    for (t_ms, flags) in [(1, 5), (2, 5), (3, 4)] {
+        normalizer
+            .observe(model_state_observation(t_ms, 1, flags), &mut sink)
+            .expect("model state");
+    }
+    assert_eq!(set_flags(&mut sink), [Some(5), Some(4)]);
+}
+
+#[test]
+fn a_model_state_before_the_spawn_waits_for_it() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    normalizer
+        .observe(model_state_observation(0, 1, 5), &mut sink)
+        .expect("model state");
+    assert_eq!(sink.take_events(), []);
+    normalizer
+        .observe(entity_observation(1, 1, player_parts(5, "Bob")), &mut sink)
+        .expect("spawn");
+    let events = sink.take_events();
+    let [Event::Spawn(body)] = &events[..] else {
+        panic!("expected spawn, got {events:?}");
+    };
+    assert_eq!(body.components.model_state, Some(model_state(5)));
+}
+
+#[test]
+fn recorder_ticks_win_over_the_repeated_model_state() {
+    let steam = 9_007_199_254_740_995_u64;
+    let mut normalizer = Normalizer::new(&test_header(31_000, Some(steam)));
+    let mut sink = CollectSink::default();
+    let mut observe = |observation| normalizer.observe(observation, &mut sink).expect("valid");
+    observe(entity_observation(0, 1, player_parts(steam, "rec")));
+    // Before the first tick the RPC is the only source.
+    observe(model_state_observation(10, 1, 4));
+    observe(tick_observation(
+        100,
+        TickPayload {
+            position: None,
+            model_state: Some(model_state(5)),
+            parent: None,
+        },
+    ));
+    observe(model_state_observation(1_100, 1, 4));
+    // Without ticks, the RPC counts again.
+    observe(model_state_observation(1_101, 1, 12));
+    let events = sink.take_events();
+    let flags: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Patch(body) => body.set.model_state.as_ref()?.flags.0,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flags, [4, 5, 12]);
+}

@@ -57,6 +57,14 @@ export class LevelRange {
     this.enter[this.count] = Infinity;
   }
 
+  /** The level that `pick` gives to everything between two values of `depth / size`,
+   * whatever drew before, or -1 when it depends. */
+  common(low: number, high: number): number {
+    let level = 0;
+    while (low >= this.enter[level + 1]) level++;
+    return level === this.count - 1 || high < this.leave[level + 1] ? level : -1;
+  }
+
   /** The level of an instance that drew at level `current`. `depth` is the squared
    * distance to the centre of its bounding sphere, `size` its squared radius. */
   pick(current: number, depth: number, size: number): number {

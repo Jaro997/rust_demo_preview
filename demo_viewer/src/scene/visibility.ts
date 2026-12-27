@@ -1,6 +1,6 @@
 import type { AssetCatalog } from './assets.ts';
 import type { EntityVisual } from './entityVisual.ts';
-import { hiddenByToggles, isDoorPrefab, type VisibilityToggles } from './prefabs.ts';
+import { hiddenByToggles, inCategory, isDoorPrefab, type VisibilityToggles } from './prefabs.ts';
 import type { RenderCategory } from '../viewTypes.ts';
 
 /** The hide-toggle state and the rules that map a row onto its toggle. The
@@ -15,13 +15,7 @@ export class VisibilityController {
 
   /** The rows a toggle covers. Doors follow the prefab path list, not a category. */
   belongs(toggle: keyof VisibilityToggles): (view: EntityVisual) => boolean {
-    switch (toggle) {
-      case 'players': return view => view.category === 'player';
-      case 'buildings': return view => view.category === 'building';
-      case 'deployables': return view => view.category === 'deployable';
-      case 'prefabs': return view => view.category === 'unknown';
-      case 'doors': return view => this.isDoor(view.prefabId);
-    }
+    return toggle === 'doors' ? view => this.isDoor(view.prefabId) : view => inCategory(toggle, view.category);
   }
 
   /** True when players are shown. */

@@ -12,8 +12,8 @@ use super::merge::{
 use super::transform::SampleKind;
 use super::{Normalizer, ObservationContext, Sink};
 use crate::contract::{
-    ComponentMap, ComponentName, ContractError, EntityKey, Event, PatchEvent, RemoveEvent,
-    RemoveReason, SpawnEvent,
+    ComponentMap, ComponentName, ContractError, EmoteComponent, EntityKey, Event, PatchEvent,
+    RemoveEvent, RemoveReason, SpawnEvent,
 };
 use crate::decode::{InventoryUpdate, PartialComponents};
 use std::sync::Arc;
@@ -97,6 +97,7 @@ impl Normalizer {
             &mut replacements,
         );
         merge_partial_fields(old, &mut supplied, &mut replacements, &mut clear);
+        keep_known_emote(old, &mut supplied);
         supplied.take_whole_into(&mut replacements);
         clear_empty_model_state(old, &mut replacements, &mut clear);
         self.links
@@ -188,7 +189,7 @@ impl Normalizer {
             .map_err(|_| ContractError::syntax("entity", "invalid lifetime key"))
     }
 
-    fn emit_patch(
+    pub(super) fn emit_patch(
         &mut self,
         ctx: &ObservationContext,
         key: EntityKey,
@@ -311,6 +312,14 @@ fn merge_partial_fields(
     merge_combat_field(old, supplied, replacements, clear);
     merge_inventory_field(old, supplied, replacements, clear);
     merge_metabolism_field(old, supplied, replacements, clear);
+}
+
+/// An entity packet repeats a looped emote without its start, so the known one stays.
+fn keep_known_emote(old: &ComponentMap, supplied: &mut PartialComponents) {
+    let id = |emote: &EmoteComponent| emote.id;
+    if old.emote.as_ref().map(id) == supplied.emote.as_ref().map(id) {
+        supplied.emote = None;
+    }
 }
 
 /// A present but empty model state means no model state; clear the known one.

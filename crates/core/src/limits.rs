@@ -227,6 +227,38 @@ pub(crate) const MAX_PLAYER_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 /// measured.
 pub(crate) const MAX_TERRAIN_HEIGHT_SIDE: u32 = 4096;
 
+/// Largest accepted height side of the ground part.
+///
+/// The bake halves a larger height grid to this side, which gives a sample
+/// every 2.5 m on the largest maps of the game. Source: code choice.
+pub(crate) const MAX_GROUND_HEIGHT_SIDE: usize = 2049;
+
+/// Largest accepted side of the ground weights. It is the side of the splat
+/// layer of a 4,000 m or larger map. Source: code choice, measured on maps.
+pub(crate) const MAX_GROUND_SPLAT_SIDE: usize = 2048;
+
+/// Largest accepted side of the biome weights of the ground part.
+///
+/// A biome border is far wider than one of these texels. Source: code choice.
+pub(crate) const MAX_GROUND_BIOME_SIDE: usize = 512;
+
+/// Largest accepted side of the water grid of the ground part.
+///
+/// A river is about two cells wide on the largest maps. Source: code choice.
+pub(crate) const MAX_GROUND_WATER_SIDE: usize = 1025;
+
+/// Largest accepted number of paths in the ground part.
+///
+/// Further paths of a map are left out. The largest measured map has 134
+/// paths. Source: code choice.
+pub(crate) const MAX_GROUND_PATHS: usize = 4096;
+
+/// Largest accepted number of path nodes in the ground part.
+///
+/// Paths past this number are left out. The largest measured map has 12,208
+/// nodes. Source: code choice.
+pub(crate) const MAX_GROUND_NODES: usize = 200_000;
+
 /// Largest accepted console string in bytes.
 ///
 /// Bounds one console print record (1 MiB). Rejects a larger console payload

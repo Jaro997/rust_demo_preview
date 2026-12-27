@@ -41,3 +41,18 @@ test('equal text gives equal numbers', () => {
   assert.equal(contentOrder('models/wall.glb#0'), contentOrder('models/wall.glb#0'));
   assert.notEqual(contentOrder('models/wall.glb#0'), contentOrder('models/wall.glb#1'));
 });
+
+test('materials with the same shader draw one after the other', () => {
+  const cut = (content: string): THREE.Material => Object.assign(material(content), { alphaTest: 0.5 });
+  const list = ['a', 'b', 'c', 'd', 'e', 'f'].map((name, index) => item(name, index % 2 ? cut(name) : material(name)));
+  const kinds = [...list].sort(compareOpaque).map(entry => entry.material.alphaTest > 0);
+  assert.equal(kinds.filter((kind, index) => index > 0 && kind !== kinds[index - 1]).length, 1);
+});
+
+test('a texture that arrives later does not move a material', () => {
+  const late = new THREE.MeshStandardMaterial();
+  const list = [item('a', late), item('b', material('b')), item('c', new THREE.MeshStandardMaterial({ alphaTest: 0.5 }))];
+  const before = [...list].sort(compareOpaque).map(entry => entry.content);
+  late.map = new THREE.Texture();
+  assert.deepEqual([...list].sort(compareOpaque).map(entry => entry.content), before);
+});

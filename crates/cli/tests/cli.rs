@@ -1830,6 +1830,20 @@ fn a_second_conversion_skips_and_never_replaces_another_demo() {
 }
 
 #[test]
+fn a_file_that_misses_deaths_is_converted_again() {
+    let dir = synthetic_dir("pack-deaths");
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/small.rustpack");
+    let old_text = old.to_str().expect("path text");
+    let output = run_cli_in(dir.path(), &["restore", old_text, "-o", "a.dem"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    std::fs::create_dir(dir.path().join("packs")).expect("folder");
+    std::fs::copy(&old, dir.path().join("packs/a.rustpack")).expect("old file");
+    let skipped = || json_lines(&convert(dir.path(), &["a.dem"], &[]))[0]["skipped"].clone();
+    assert_eq!(skipped(), false);
+    assert_eq!(skipped(), true);
+}
+
+#[test]
 fn damaged_files_and_a_failed_demo_do_not_stop_the_others() {
     let dir = synthetic_dir("pack-damage");
     synthetic_demo(dir.path(), "a.dem");

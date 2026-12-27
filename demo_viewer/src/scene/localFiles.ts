@@ -4,7 +4,7 @@
 import type { Vec3 } from '../replay/types.ts';
 
 /** Number of a block format in a texture file. */
-export const BLOCKS = { BC1: 1, BC4: 4, BC5: 5, BC7: 7, RGBA8: 8 } as const;
+export const BLOCKS = { BC1: 1, BC3: 3, BC4: 4, BC5: 5, BC7: 7, RGBA8: 8 } as const;
 type Blocks = (typeof BLOCKS)[keyof typeof BLOCKS];
 
 /** A texture as a material uses it. */
@@ -38,6 +38,31 @@ export interface LookLayer {
   readonly falloff: number;
 }
 
+/** A fine tiled picture that multiplies a surface. Its middle grey changes nothing. */
+export interface LookGrain {
+  readonly map: TextureUse;
+  readonly normalMap: TextureUse | null;
+  readonly uv: UvTransform;
+  /** It uses the second set of texture coordinates. */
+  readonly second: boolean;
+  readonly strength: number;
+  readonly normalScale: number;
+}
+
+/** Where the snow, grass, or sand of the ground lies on an object: where it faces
+ * upwards, where the painted vertex data says so, or where a mask does. */
+export interface LookCover {
+  readonly by: 'slope' | 'paint' | 'mask';
+  readonly mask: TextureUse | null;
+  /** Weight of the upward part of the normal. */
+  readonly up: number;
+  readonly factor: number;
+  readonly falloff: number;
+}
+
+/** Light that shines through leaves. The map is black where the plant is solid. */
+export interface LookLeaf { readonly map: TextureUse; readonly color: readonly [number, number, number] }
+
 /** A material of the game. Colours are linear. */
 export interface Look {
   readonly name: string;
@@ -62,6 +87,11 @@ export interface Look {
   readonly emissionMap: TextureUse | null;
   readonly vertexColors: boolean;
   readonly layers: readonly LookLayer[];
+  readonly grains?: readonly LookGrain[];
+  readonly cover?: LookCover;
+  readonly leaf?: LookLeaf;
+  /** Solid area of a leaf per unit of alpha, for the mips with 256, 128, 64, and 32 texels. */
+  readonly solid?: readonly [number, number, number, number];
 }
 
 interface PartRecord {
@@ -84,6 +114,8 @@ interface ModelRecord {
   readonly max: Rgb;
   readonly levels: readonly { readonly error: number; readonly triangles: number }[];
   readonly materials: readonly Look[];
+  /** GUID of each material, by which a skin names those that it replaces. */
+  readonly materialIds: readonly string[];
   readonly parts: readonly PartRecord[];
 }
 
@@ -101,7 +133,7 @@ export interface LocalPart {
   readonly levels: readonly (readonly [first: number, count: number])[];
 }
 
-export interface LocalModel extends Pick<ModelRecord, 'min' | 'max' | 'levels' | 'materials'> {
+export interface LocalModel extends Pick<ModelRecord, 'min' | 'max' | 'levels' | 'materials' | 'materialIds'> {
   readonly parts: readonly LocalPart[];
   readonly bytes: number;
 }
@@ -109,7 +141,9 @@ export interface LocalModel extends Pick<ModelRecord, 'min' | 'max' | 'levels' |
 export interface LocalTexture {
   readonly format: Blocks;
   readonly srgb: boolean;
-  /** Largest first. */
+  /** More than 1 for a texture array. */
+  readonly layers: number;
+  /** Largest first. Each holds the blocks of all layers, one layer after the other. */
   readonly mips: readonly { readonly width: number; readonly height: number; readonly data: Uint8Array }[];
 }
 
@@ -120,6 +154,7 @@ const MODEL_HEAD = 16;
 const TEXTURE_HEAD = 32;
 const MIP_RECORD = 16;
 const MAX_MIPS = 16;
+const MAX_LAYERS = 64;
 
 type ViewType<T> = { new (buffer: ArrayBuffer, offset: number, length: number): T; readonly BYTES_PER_ELEMENT: number };
 
@@ -141,7 +176,8 @@ export function parseLocalModel(file: ArrayBuffer): LocalModel {
   const parts = record.parts.map(part => {
     check(part.material < materials.length && part.levels.length === levels.length, 'model part');
     // Without this data the layers would hide the material below them.
-    check(!materials[part.material].layers.length || typeof part.paint === 'number', 'model part');
+    const { layers, cover } = materials[part.material];
+    check((!layers.length && cover?.by !== 'paint') || typeof part.paint === 'number', 'model part');
     const indices = part.levels.reduce((end, [first, count]) => Math.max(end, first + count), 0);
     const { vertices } = part;
     return {
@@ -156,14 +192,14 @@ export function parseLocalModel(file: ArrayBuffer): LocalModel {
       levels: part.levels,
     };
   });
-  return { min: record.min, max: record.max, levels, materials, parts, bytes: file.byteLength };
+  return { min: record.min, max: record.max, levels, materials, materialIds: record.materialIds ?? [], parts, bytes: file.byteLength };
 }
 
 /** Read a texture file. The mips are views into `file`. */
 export function parseLocalTexture(file: ArrayBuffer): LocalTexture {
   check(file.byteLength >= TEXTURE_HEAD, 'texture');
-  const [magic, version, format, srgb, count] = new Uint32Array(file, 0, 5);
-  check(magic === TEXTURE_MAGIC && version === VERSION && count > 0 && count <= MAX_MIPS &&
+  const [magic, version, format, srgb, count, layers] = new Uint32Array(file, 0, 6);
+  check(magic === TEXTURE_MAGIC && version === VERSION && count > 0 && count <= MAX_MIPS && layers <= MAX_LAYERS &&
     TEXTURE_HEAD + count * MIP_RECORD <= file.byteLength &&
     (Object.values(BLOCKS) as number[]).includes(format), 'texture header');
   const table = new Uint32Array(file, TEXTURE_HEAD, count * 4);
@@ -171,5 +207,5 @@ export function parseLocalTexture(file: ArrayBuffer): LocalTexture {
     const [width, height, offset, size] = table.subarray(mip * 4);
     return { width, height, data: new Uint8Array(file, offset, size) };
   });
-  return { format: format as Blocks, srgb: srgb !== 0, mips };
+  return { format: format as Blocks, srgb: srgb !== 0, layers: Math.max(1, layers), mips };
 }

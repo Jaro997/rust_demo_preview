@@ -167,6 +167,16 @@ impl World {
                 }
                 self.networks.remove(&key.network());
             }
+            Event::Signal(body) => {
+                for key in [Some(body.entity), body.player.0].into_iter().flatten() {
+                    if !self.entities.contains_key(&key) {
+                        return Err(ContractError::conflict(
+                            &key.to_string(),
+                            "lifetime is not visible",
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
         self.after_seq = after_seq;
@@ -521,6 +531,38 @@ mod tests {
         World::sort_snapshot_arcs(&mut arcs);
         let keys: Vec<String> = arcs.iter().map(|(key, _)| key.to_string()).collect();
         assert_eq!(keys, vec!["10:0".to_owned(), "9:0".to_owned()]);
+    }
+
+    #[test]
+    fn a_signal_needs_live_entities() {
+        let mut world = World::new();
+        let key = |network| EntityKey::new(network, 0).expect("key");
+        let signal = |entity, player| {
+            Event::Signal(crate::contract::SignalEvent {
+                t_ms: 0,
+                seq: 1,
+                source: None,
+                entity,
+                signal: 0,
+                text: Req::null(),
+                player: Req(player),
+            })
+        };
+        world
+            .apply(
+                &spawn_event(0, key(1), network_components()),
+                MAX_DURATION_MS,
+            )
+            .expect("spawn");
+        for event in [signal(key(2), None), signal(key(1), Some(key(2)))] {
+            world
+                .apply(&event, MAX_DURATION_MS)
+                .expect_err("entity 2 is not live");
+        }
+        world
+            .apply(&signal(key(1), Some(key(1))), MAX_DURATION_MS)
+            .expect("valid");
+        assert_eq!(world.after_seq(), 1);
     }
 
     #[test]

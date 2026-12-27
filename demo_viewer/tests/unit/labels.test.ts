@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import * as THREE from 'three';
 import { MAX_SCENE_LABELS, labelIconRow, labelShown, labelText, playerLabelMode, truncatePlayerName, visibleLabels, LabelSlotPool } from '../../src/scene/labels.ts';
 import { LabelRows, labelHeight } from '../../src/scene/labelRows.ts';
-import { labelContentAt, labelContentInputs, labelSignature, sameLabelInputs } from '../../src/scene/labelContent.ts';
-import type { LabelContent } from '../../src/scene/labelContent.ts';
+import { labelContentAt, labelContentInputs, labelSignature, PLAIN, sameLabelInputs } from '../../src/scene/labelContent.ts';
+import type { LabelContent, LabelSign } from '../../src/scene/labelContent.ts';
 import type { EntityVisual } from '../../src/scene/worldObjects.ts';
 import type { InventoryContainer } from '../../src/replay/types.ts';
 import type { LabelSettings } from '../../src/scene/labels.ts';
@@ -149,6 +149,29 @@ test('a distance-band change invalidates the label content cache', () => {
   assert.equal(labelContentAt(row, 200, false, undefined, settings)?.kind, 'distant');
 });
 
+test('the marks of a label: a frame for the pointer, a rim for a shot, a word for who is down, and no name for a stranger', () => {
+  const settings: LabelSettings = {
+    annotations: false, playerLabelsVisible: true,
+    playerFullLabelDistance: 100, playerLabelDistance: 500,
+    playerGearVisible: false, playerBeltVisible: false,
+  };
+  const row = visual({ category: 'player', name: 'Player', clanId: '7' });
+  const content = (distance: number, sign: LabelSign): LabelContent | null => labelContentAt(row, distance, false, undefined, settings, sign);
+  const plain = content(50, PLAIN)!;
+  const aimed = content(50, { ...PLAIN, aimed: true })!, shoots = content(50, { ...PLAIN, shoots: true })!;
+  assert.deepEqual(aimed, { ...plain, aimed: true });
+  assert.deepEqual(shoots, { ...plain, shoots: true }, 'the colour of the clan stays');
+  const down = content(50, { ...PLAIN, state: 'downed' })!;
+  assert.equal(new Set([plain, aimed, shoots, down, { ...plain, selected: true }].map(labelSignature)).size, 5, 'each mark paints anew');
+  assert.equal(content(50, { ...PLAIN, most: 'none' }), null);
+  assert.equal(content(50, { ...PLAIN, most: 'distant' })?.kind, 'distant');
+  assert.equal(content(400, { ...PLAIN, most: 'full' })?.kind, 'distant');
+  assert.equal(content(600, { ...PLAIN, most: 'distant' }), null);
+  const inputs = (sign: LabelSign): ReturnType<typeof labelContentInputs> => labelContentInputs(row, 50, false, undefined, settings, sign);
+  assert.equal(sameLabelInputs(inputs(PLAIN), inputs(PLAIN)), true);
+  for (const sign of [{ ...PLAIN, aimed: true }, { ...PLAIN, shoots: true }, { ...PLAIN, state: 'out' as const }, { ...PLAIN, most: 'none' as const }]) assert.equal(sameLabelInputs(inputs(PLAIN), inputs(sign)), false);
+});
+
 test('player names truncate to twenty code points plus an ellipsis', () => {
   assert.equal(truncatePlayerName('short'), 'short');
   assert.equal(truncatePlayerName('a'.repeat(20)), 'a'.repeat(20));
@@ -184,7 +207,7 @@ test('icon rows keep slot order, mark the held item, and preserve empty belt slo
 
 test('the repaint signature covers the icon display name', () => {
   const content: LabelContent = {
-    kind: 'full', text: 'Player', swatch: null, selected: false,
+    kind: 'full', text: 'Player', swatch: null, selected: false, aimed: false, shoots: false, state: null,
     rows: [[{ shortname: 'rifle', displayName: 'Rifle', uid: '1', held: false }]],
   };
   const renamed: LabelContent = {

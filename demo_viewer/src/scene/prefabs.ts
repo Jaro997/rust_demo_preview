@@ -22,9 +22,14 @@ export interface VisibilityToggles {
 /** The hide toggle that covers each render category. Typed as a full record so a
  * new category must state its toggle here. */
 const CATEGORY_TOGGLE: Record<RenderCategory, keyof VisibilityToggles | null> = {
-  building: 'buildings', deployable: 'deployables', player: 'players', unknown: 'prefabs',
-  vehicle: null, projectile: null, excluded: null,
+  building: 'buildings', deployable: 'deployables', player: 'players', vehicle: 'prefabs', unknown: 'prefabs',
+  projectile: null, excluded: null,
 };
+
+/** True when `toggle` is the hide toggle of a render category. */
+export function inCategory(toggle: keyof VisibilityToggles, category: RenderCategory): boolean {
+  return CATEGORY_TOGGLE[category] === toggle;
+}
 
 /** True when a hide toggle covers a row of `category`. `isDoor` is the row's
  * door-kind membership and is read only when the doors toggle is off. */

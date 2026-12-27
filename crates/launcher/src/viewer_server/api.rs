@@ -40,6 +40,12 @@ pub(super) fn respond(
     let path: Vec<&str> = path[PREFIX.len()..].split('/').collect();
     match (request.method, &path[..]) {
         (Method::Get, ["demos"]) => list_demos(connection, sessions),
+        (Method::Get, ["overview"]) => {
+            match parameter(query, "demo").and_then(|name| sessions.overview(&name)) {
+                Some(events) => reply(connection, 200, &events),
+                None => fail(connection, 404, "This demo was not read yet."),
+            }
+        }
         (Method::Post, ["live"]) => open_demo(connection, request, query, sessions),
         (Method::Get, ["live", id, "updates"]) => stream_updates(connection, id, query, sessions),
         (Method::Get, ["live", id, part @ ..]) => {
@@ -180,9 +186,14 @@ fn read_part(demo: &LiveReplay, path: &[&str], query: &str) -> Option<Part> {
                 .ok()??;
             Some(binary(chunks.into_iter().map(Arc::from).collect()))
         }
+        ["voices"] => {
+            let reply = demo.voices(number(query, "from").unwrap_or(0));
+            Some(binary(vec![reply.into()]))
+        }
         ["terrain", "metadata"] => terrain(LiveTerrainPart::Metadata, JSON),
         ["terrain", "heights"] => terrain(LiveTerrainPart::Heights, BINARY),
         ["terrain", "surface"] => terrain(LiveTerrainPart::Surface, "image/png"),
+        ["terrain", "ground"] => terrain(LiveTerrainPart::Ground, BINARY),
         _ => None,
     }
 }

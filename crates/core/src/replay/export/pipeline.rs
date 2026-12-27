@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::ScopedJoinHandle;
 
+pub(crate) use live::ViewIndex;
 #[cfg(test)]
 pub(crate) use live::tests::demo as test_demo;
 pub use live::{LiveReplay, LiveTerrain, LiveTerrainPart};
-pub(crate) use live::{VIEW_VERSION, ViewIndex};
 pub(super) use normalize::NormalizedReduction;
 use normalize::{NormalizeError, NormalizerStage, normalize_waves};
 pub(super) use sink::ExportSink;

@@ -1,17 +1,19 @@
 import type { ReplayInput } from './source.ts';
-import { RowMirror } from './rowMirror.ts';
-import type { EntityState, ReplyTiming, Snapshot, WorkerReply, WorkerRequest } from './types.ts';
+import { ReplyLists } from './listMirror.ts';
+import { RowMirror, type PatchDelta, type RowPatch, type SeekDelta } from './rowMirror.ts';
+import type { AdvanceDelta, EntityState, ReplyTiming, Snapshot, WorkerReply, WorkerRequest } from './types.ts';
 
 type WithoutGeneration<T> = Omit<T, 'generation'>;
 /** One decoded playback event delivered to client subscribers. */
 export type ReplayClientEvent =
   | WithoutGeneration<Extract<WorkerReply, { type: 'ready' }>>
   | { type: 'snapshot'; snapshot: Snapshot; timing?: ReplyTiming }
-  | WithoutGeneration<Extract<WorkerReply, { type: 'advance' }>>
+  | { type: 'advance'; delta: AdvanceDelta; timing?: ReplyTiming }
   | Extract<WorkerReply, { type: 'terrain' }>
   | Extract<WorkerReply, { type: 'details' }>
   | Extract<WorkerReply, { type: 'looks' }>
   | Extract<WorkerReply, { type: 'early-bases' }>
+  | Extract<WorkerReply, { type: 'activity-rows' }>
   | { type: 'error'; message: string };
 
 /** Latest-request-wins gate for transport requests: only the newest generation
@@ -33,7 +35,9 @@ export class ReplayClient {
   /** Rows of the last state that the worker sent. */
   private readonly rows = new RowMirror();
   /** Rows that came ahead of their reply. */
-  private early: EntityState[] = [];
+  private early: (EntityState | RowPatch)[] = [];
+  /** Lists of the last state that the worker sent. */
+  private readonly lists = new ReplyLists();
 
   subscribe(listener: (event: ReplayClientEvent) => void): () => void {
     this.listeners.add(listener);
@@ -80,13 +84,6 @@ export class ReplayClient {
       : { type: 'advance', tMs, afterSeq, speed, generation: this.gate.begin() });
   }
 
-  /** Supersede the in-flight request and gate its reply out; the worker may
-   * finish the work. Only for a pending seek/open, never for a pending advance. */
-  cancelPending(): void {
-    this.gate.cancel();
-    this.send({ type: 'cancel' });
-  }
-
   private send(request: WorkerRequest): void {
     this.worker?.postMessage(request);
   }
@@ -94,7 +91,7 @@ export class ReplayClient {
   private receive(worker: Worker, reply: WorkerReply): void {
     if (worker !== this.worker) return;
     // Late parts and looks belong to the open demo, whatever request is newest.
-    if (reply.type === 'terrain' || reply.type === 'details' || reply.type === 'looks' || reply.type === 'early-bases') {
+    if (reply.type === 'terrain' || reply.type === 'details' || reply.type === 'looks' || reply.type === 'early-bases' || reply.type === 'activity-rows') {
       this.emit(reply);
       return;
     }
@@ -104,16 +101,20 @@ export class ReplayClient {
     }
     if (this.early.length && (reply.type === 'ready' || reply.type === 'advance' || reply.type === 'snapshot')) {
       // The rows are this reply's own copy, so the lists can be joined in place.
-      if (reply.type === 'ready') reply.snapshot.entities = this.early.concat(reply.snapshot.entities);
-      else reply.delta.changed = this.early.concat(reply.delta.changed);
+      if (reply.type === 'ready') reply.snapshot.entities = this.rows.unpack(this.early).concat(reply.snapshot.entities);
+      else (reply.delta as Pick<PatchDelta, 'changed'>).changed = this.early.concat(reply.delta.changed);
       this.early = [];
     }
     // Every state updates the rows, also one that a newer request replaces,
     // because the next change builds on it.
-    let snapshot: Snapshot | undefined;
-    if (reply.type === 'ready') this.rows.reset(reply.snapshot.entities);
-    else if (reply.type === 'advance') this.rows.apply(reply.delta);
-    else if (reply.type === 'snapshot') snapshot = this.rows.snapshot(reply.delta);
+    let snapshot: Snapshot | undefined, delta: AdvanceDelta | undefined;
+    if (reply.type === 'ready') {
+      this.rows.reset(reply.snapshot.entities);
+      this.lists.reset(reply.snapshot);
+    } else if (reply.type === 'advance') {
+      delta = this.lists.unpack<AdvanceDelta>({ ...reply.delta, changed: this.rows.unpack(reply.delta.changed) });
+      this.rows.apply(delta);
+    } else if (reply.type === 'snapshot') snapshot = this.rows.snapshot(this.lists.unpack<SeekDelta>(reply.delta));
     // A close reply has no generation; close() handles it on its own listener.
     if (!('generation' in reply) || !this.gate.accept(reply.generation)) return;
     switch (reply.type) {
@@ -124,9 +125,7 @@ export class ReplayClient {
         if (snapshot) this.emit(reply.timing === undefined ? { type: 'snapshot', snapshot } : { type: 'snapshot', snapshot, timing: reply.timing });
         break;
       case 'advance':
-        this.emit(reply.timing === undefined
-          ? { type: 'advance', delta: reply.delta }
-          : { type: 'advance', delta: reply.delta, timing: reply.timing });
+        if (delta) this.emit(reply.timing === undefined ? { type: 'advance', delta } : { type: 'advance', delta, timing: reply.timing });
         break;
       case 'error':
         this.emit({ type: 'error', message: reply.message });

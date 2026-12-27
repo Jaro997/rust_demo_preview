@@ -194,6 +194,7 @@ fn synthetic_map() -> PreparedMap {
             heights: vec![0; 16],
             surface: synthetic_png(1, 1),
             surface_size: (1, 1),
+            ground: None,
             warnings: Vec::new(),
         }),
         decor: Arc::from(Vec::<DecorPlacement>::new()),

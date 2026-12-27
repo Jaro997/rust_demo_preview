@@ -19,8 +19,11 @@ The launcher offers the first two. The third leaves out the replay and plays lik
 
 - A conversion never changes or deletes a `.dem` file. It writes a temporary file, reads all of it
   back, compares the checksums, and only then renames it.
-- A file made from the same demo (size and modification time) is kept. Any other file with the same
-  name stops the conversion unless `--overwrite` is given.
+- A file made from the same demo (size and modification time) is kept, unless it misses deaths (`allDeaths` below):
+  that one is converted again. Any other file with the same
+  name stops the conversion unless `--overwrite` is given. A file of an older view version is kept, too. Version 1 has
+  no signals and few model states of other players, versions 1 and 2 have no emotes, and versions 1 to 3
+  have no time of the day; convert them again with `--overwrite` to get them.
 - Restore checks the size and the SHA-256, sets the recorded modification time, and never replaces a
   different file.
 - A demo that cannot be decoded completely is stored without a replay, and the program says so.
@@ -41,7 +44,9 @@ A block in the index is `[offset, stored bytes, decoded bytes]`. The index holds
 
 - `source`: size and modification time (nanoseconds since 1970) of the demo.
 - `view`: the view section with its own `version`, or `null`. A program that does not know the
-  version decodes the original demo instead.
+  version decodes the original demo instead. Version 2 has the layout of version 1, but it can hold
+  `signal.event` rows and `player.appearance`, version 3 also the `emote` component, and version 4 the
+  `environment` component. This program writes 4 and plays all of them.
 - `original`: file name, size, SHA-256, codec, and segments of the demo, or `null`.
 
 A reader of one section never reads the other.
@@ -58,6 +63,8 @@ The blocks are gzip, which a browser decodes itself. The gzip checksum covers ea
 | `states` | Entity versions as packed rows, 512 in each block |
 | `events` | One block for each event chunk, as columns |
 | `terrain` | Metadata (JSON), heights, and surface (PNG); `null` for a demo without terrain |
+| `ground` | The ground part (`map-format.md`, section "Ground part"). The field is missing in files from before it and in demos without terrain. An older program ignores it |
+| `allDeaths` | `true`: the activity rows hold every death. The field is missing in older files, which miss most deaths after the first one of a player; converting the demo again replaces such a file, also without `--overwrite` |
 
 ### Entity versions
 

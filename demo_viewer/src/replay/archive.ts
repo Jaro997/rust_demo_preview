@@ -1,7 +1,9 @@
 import { BlobReader, ZipReader, type FileEntry } from '@zip.js/zip.js';
 import type { ActivityEvent, EntryIndex, Manifest, PlayerCatalog, TimelineEntryIndex, ReplayEvent, EntityState, TerrainData, TerrainMetadata } from './types.ts';
 import type { CheckpointChange, EventReader, ReplaySource } from './source.ts';
+import type { GroundData } from './groundTypes.ts';
 import { EntryCache } from './archiveCache.ts';
+import { unpackGround } from './ground.ts';
 import type { LookCollector } from './looks.ts';
 import { integer, literal, object, parseJson, parseJsonLine, requireValue, validatePath, vector } from './checks.ts';
 import { validateActivity, validateEntity, validateEvent } from './validation.ts';
@@ -432,7 +434,16 @@ export class ReplayArchive implements ReplaySource {
     requireValue(this.entries.get(t.surface.path)?.compressionMethod === 0, `${t.surface.path}: Terrain surface must be STORED`);
     const surface = await this.bytes(t.surface, MAX_ENTRY_BYTES, signal), png = new DataView(surface.buffer, surface.byteOffset, surface.byteLength);
     requireValue(surface.length >= 33 && png.getUint32(0) === 0x89504e47 && png.getUint32(4) === 0x0d0a1a0a && png.getUint32(8) === 13 && png.getUint32(12) === 0x49484452 && png.getUint32(16) === metadata.surfaceWidth && png.getUint32(20) === metadata.surfaceHeight && surface[24] === 8 && [2, 6].includes(surface[25]) && surface[26] === 0 && surface[27] === 0 && surface[28] === 0, `${t.surface.path}: Unsupported PNG terrain surface`);
-    return { metadata, heights, surface };
+    let ground: GroundData | null = null;
+    if (t.ground) {
+      const part = await this.bytes(t.ground, MAX_ENTRY_BYTES, signal);
+      try {
+        ground = unpackGround(part);
+      } catch (error) {
+        throw atRecord(t.ground.path, 0, error);
+      }
+    }
+    return { metadata, heights, surface, ground };
   }
   async close(): Promise<void> {
     this.controller.abort();

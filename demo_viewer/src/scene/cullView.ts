@@ -7,7 +7,7 @@ const _frustum = new THREE.Frustum();
  * It reads the camera pose, the lens, and the picture height only, never a frame-rate measurement, so the same view
  * always selects the same geometry. */
 export class CullView {
-  /** Six inward planes as x, y, z, w. */
+  /** Six inward planes as x, y, z, w. The near one is the last. */
   readonly planes = new Float64Array(24);
   x = 0;
   y = 0;
@@ -16,13 +16,15 @@ export class CullView {
   pixels = 0;
   /** Largest deviation of a simplified model, in pixels. Zero draws full detail. */
   detailLimit = 0;
+  /** Metres before the camera that are cut away. */
+  cut = 0;
   /** Grows whenever the view changes. */
   version = 0;
   private readonly last = new Float64Array(16);
 
-  /** Take the current camera pose, the picture height in pixels, and the detail
-   * limit. Returns true when the view changed. */
-  update(camera: THREE.PerspectiveCamera, height = 0, detailLimit = 0): boolean {
+  /** Take the current camera pose, the picture height in pixels, the detail limit, and the
+   * metres that are cut away. Returns true when the view changed. */
+  update(camera: THREE.PerspectiveCamera, height = 0, detailLimit = 0, cut = 0): boolean {
     camera.updateMatrixWorld();
     _projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     const { last } = this;
@@ -30,24 +32,43 @@ export class CullView {
     let changed = this.version === 0;
     for (let i = 0; i < 16; i++) if (last[i] !== elements[i]) { last[i] = elements[i]; changed = true; }
     const pixels = height / 2 * camera.projectionMatrix.elements[5];
-    if (pixels !== this.pixels || detailLimit !== this.detailLimit) {
+    if (pixels !== this.pixels || detailLimit !== this.detailLimit || cut !== this.cut) {
       this.pixels = pixels;
       this.detailLimit = detailLimit;
+      this.cut = cut;
       changed = true;
     }
     if (!changed) return false;
     this.version++;
-    _frustum.setFromProjectionMatrix(_projection, camera.coordinateSystem);
+    _frustum.setFromProjectionMatrix(_projection, camera.coordinateSystem, camera.reversedDepth);
     _frustum.planes.forEach((plane, i) => {
       this.planes[i * 4] = plane.normal.x;
       this.planes[i * 4 + 1] = plane.normal.y;
       this.planes[i * 4 + 2] = plane.normal.z;
       this.planes[i * 4 + 3] = plane.constant;
     });
+    if (cut > camera.near) this.planes[23] -= cut - camera.near;
     const position = camera.matrixWorld.elements;
     this.x = position[12];
     this.y = position[13];
     this.z = position[14];
     return true;
   }
+
+  /** True for a place in what is cut away. */
+  cutsAway(x: number, y: number, z: number): boolean {
+    const { planes } = this;
+    return this.cut > 0 && planes[20] * x + planes[21] * y + planes[22] * z + planes[23] < 0;
+  }
+}
+
+/** Whether a sphere is on the outer side of one of the planes. `outside` is its radius,
+ * negated. */
+export function isOutside(planes: Float64Array, x: number, y: number, z: number, outside: number): boolean {
+  return planes[0] * x + planes[1] * y + planes[2] * z + planes[3] < outside ||
+    planes[4] * x + planes[5] * y + planes[6] * z + planes[7] < outside ||
+    planes[8] * x + planes[9] * y + planes[10] * z + planes[11] < outside ||
+    planes[12] * x + planes[13] * y + planes[14] * z + planes[15] < outside ||
+    planes[16] * x + planes[17] * y + planes[18] * z + planes[19] < outside ||
+    planes[20] * x + planes[21] * y + planes[22] * z + planes[23] < outside;
 }

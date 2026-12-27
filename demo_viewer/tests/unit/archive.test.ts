@@ -3,10 +3,12 @@ import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { BoundedBlobReader, boundedSink, ReplayArchive } from '../../src/replay/archive.ts';
 import { ReplayEngine } from '../../src/replay/engine.ts';
+import { unpackGround } from '../../src/replay/ground.ts';
 import { validatePath } from '../../src/replay/checks.ts';
 import { validateManifest } from '../../src/replay/manifestValidation.ts';
 import { ZIP_METADATA_BYTES } from '../../src/replay/limits.ts';
 import { archiveBlob, encode, fixture, jsonl, replaceTimeline } from './conformance.ts';
+import { groundSample } from './groundSample.ts';
 import type { ActivityEvent, Manifest, PlayerCatalog, ReplayEvent, SpawnEvent } from '../../src/replay/types.ts';
 
 test('corrupt, oversized or inconsistent archive data fails safely', async () => {
@@ -121,7 +123,18 @@ test('embedded terrain uses bounded finite heights and PNG dimensions', async ()
     assert.ok(terrain);
     assert.deepEqual([...terrain.heights], [0, 1, 2, 3]);
     assert.equal(terrain.metadata.surfaceWidth, 1);
+    assert.equal(terrain.ground, null, 'a file from before the ground part');
   } finally { await archive.close(); }
+  const withGround = (ground: Uint8Array, records = 0): Promise<Blob> => archiveBlob((entries, m) => {
+    terrainEntries(entries, m);
+    m.terrain = { ...m.terrain!, ground: { path: 'terrain/ground.bin', bytes: ground.length, records } };
+    entries.set('terrain/ground.bin', ground);
+  });
+  const newer = await ReplayArchive.open(await withGround(groundSample()));
+  try { assert.deepEqual((await newer.terrain())?.ground, unpackGround(groundSample())); } finally { await newer.close(); }
+  const damaged = await ReplayArchive.open(await withGround(groundSample().fill(0, 0, 4)));
+  try { await assert.rejects(damaged.terrain(), /not a ground part/); } finally { await damaged.close(); }
+  await assert.rejects(ReplayArchive.open(await withGround(groundSample(), 1)), /manifest\.json/);
   const deflated = await ReplayArchive.open(await archiveBlob(terrainEntries, false, 6));
   try { await assert.rejects(deflated.terrain(), /terrain\/surface\.png: Terrain surface must be STORED/); }
   finally { await deflated.close(); }

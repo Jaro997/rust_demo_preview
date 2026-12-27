@@ -78,11 +78,14 @@ export class LogExport {
   private run(kind: LogKind): void {
     const file = this.deps.file();
     if (!file || !this.deps.duration()) {
-      this.deps.view.setLogStatus('No replay is open to export.');
+      this.deps.view.setLogStatus('No demo is open.');
       return;
     }
     const activity = kind === 'activity';
-    const label = activity ? 'Activity' : 'Chat';
+    const failed = (reason: string): void => {
+      this.deps.view.setActivityExportBusy(false);
+      this.deps.view.setLogStatus(`The export failed: ${reason}`);
+    };
     this.worker?.terminate();
     this.worker = undefined;
     this.deps.download.revoke();
@@ -92,14 +95,13 @@ export class LogExport {
     try {
       worker = this.deps.workerFactory();
     } catch (error) {
-      this.deps.view.setActivityExportBusy(false);
-      this.deps.view.setLogStatus(`${label} export failed: ${error instanceof Error ? error.message : String(error)}`);
+      failed(error instanceof Error ? error.message : String(error));
       return;
     }
     this.worker = worker;
     this.deps.view.setActivityExportBusy(activity);
     let text = '';
-    this.deps.view.setLogStatus(`Exporting full ${kind} log…`);
+    this.deps.view.setLogStatus(activity ? 'Exporting the events…' : 'Exporting the chat…');
     // Stale while superseded, invalidated, or a new file opened.
     const stale = (): boolean =>
       worker !== this.worker || generationId !== this.generation || currentSession !== this.deps.session();
@@ -108,8 +110,7 @@ export class LogExport {
       if (this.worker === worker) this.worker = undefined;
     };
     const fail = (message: string): void => {
-      this.deps.view.setActivityExportBusy(false);
-      this.deps.view.setLogStatus(`${label} export failed: ${message || 'worker error'}`);
+      failed(message || 'The worker stopped.');
       retire();
     };
     worker.onError(message => {
@@ -135,7 +136,8 @@ export class LogExport {
       retire();
       this.deps.view.setActivityExportBusy(false);
       this.deps.download.download(`${exportBase(file.name)}-${kind}.jsonl`, new Blob([text], { type: 'application/x-ndjson' }));
-      this.deps.view.setLogStatus(`Exported ${text ? text.split('\n').filter(Boolean).length : 0} ${kind} records.`);
+      const count = text.split('\n').filter(Boolean).length;
+      this.deps.view.setLogStatus(`Exported ${count} ${activity ? 'event' : 'chat line'}${count === 1 ? '' : 's'}.`);
     });
     worker.postMessage({ type: activity ? 'activity-log' : 'chat-log', file, generation: generationId });
   }

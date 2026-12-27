@@ -32,8 +32,7 @@ impl LauncherState {
     /// again while every file keeps its size and modification time.
     pub(super) fn start_asset_check(&mut self) {
         self.assets_ok = None;
-        self.asset_error.clear();
-        self.assets_status_text = String::from("Viewer assets: Checking...");
+        self.assets_status_text = String::from("Checking the downloaded models...");
         let (sender, receiver) = mpsc::channel();
         self.assets_rx = Some(receiver);
         let assets_dir = self.viewer_paths.assets.clone();
@@ -51,35 +50,24 @@ impl LauncherState {
 
     /// Apply a finished asset check, if one is ready.
     pub(super) fn drain_assets(&mut self) {
-        let mut received = false;
-        let mut reason = None;
-        let mut disconnected = false;
-        if let Some(receiver) = &self.assets_rx {
-            match receiver.try_recv() {
-                Ok(value) => {
-                    received = true;
-                    reason = value;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => disconnected = true,
+        let Some(receiver) = &self.assets_rx else {
+            return;
+        };
+        let reason = match receiver.try_recv() {
+            Ok(reason) => reason,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Some("the check stopped".to_owned()),
+        };
+        self.assets_rx = None;
+        self.assets_ok = Some(reason.is_none());
+        self.assets_status_text = match reason {
+            None => "The downloaded models are ready.".to_owned(),
+            Some(reason) => {
+                // The reason names files, so it belongs into the log.
+                push_viewer_log(&self.viewer_logs, format!("Downloaded models: {reason}"));
+                "The viewer needs them. They take about 260 MB on disk.".to_owned()
             }
-        }
-        if received || disconnected {
-            // An error about the old asset state is no longer true.
-            self.asset_error.clear();
-        }
-        if received {
-            self.assets_ok = Some(reason.is_none());
-            self.assets_status_text = match reason {
-                None => "Viewer assets: OK".to_owned(),
-                Some(reason) => format!("Viewer assets: Missing ({reason})"),
-            };
-            self.assets_rx = None;
-        } else if disconnected {
-            self.assets_rx = None;
-            self.assets_ok = Some(false);
-            self.assets_status_text = String::from("Viewer assets: Missing (the check stopped)");
-        }
+        };
     }
 
     /// Poll the asset fetch child and update viewer status.
@@ -117,7 +105,7 @@ impl LauncherState {
             self.start_asset_check();
             return;
         }
-        self.mark_fetch_incomplete("Viewer assets: Missing (fetch failed)");
+        self.mark_fetch_incomplete("The download failed.");
         if !self.fetch_failed {
             push_viewer_log(
                 &self.viewer_logs,
@@ -275,35 +263,25 @@ mod tests {
     }
 
     #[test]
-    fn an_asset_result_keeps_the_viewer_error() {
+    fn a_finished_check_tells_what_is_missing() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut state = crate::state::LauncherState::new(dir.path(), &dir.path().join("data"), &[]);
-        state.viewer_error = String::from("Port 45000 is in use.");
-        let (sender, receiver) = mpsc::channel();
-        state.assets_rx = Some(receiver);
-        sender.send(None).expect("send result");
-        state.drain_assets();
-        assert_eq!(state.viewer_error, "Port 45000 is in use.");
-        assert_eq!(state.asset_error, "");
-        assert_eq!(state.viewer_json()["status_text"], "Port 45000 is in use.");
-    }
-
-    #[test]
-    fn an_asset_result_clears_the_asset_error() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut state = crate::state::LauncherState::new(dir.path(), &dir.path().join("data"), &[]);
-        state.asset_error = String::from("Get the viewer assets first.");
-        let (sender, receiver) = mpsc::channel();
-        state.assets_rx = Some(receiver);
-        sender
-            .send(Some("model files are missing".to_owned()))
-            .expect("send result");
-        state.drain_assets();
-        assert_eq!(state.asset_error, "");
-        assert_eq!(state.assets_ok, Some(false));
+        let mut check = |result: Option<String>| {
+            let (sender, receiver) = mpsc::channel();
+            state.assets_rx = Some(receiver);
+            state.drain_assets();
+            assert!(state.assets_rx.is_some(), "no result yet");
+            sender.send(result).expect("send result");
+            state.drain_assets();
+            (state.assets_ok, state.assets_status_text.clone())
+        };
+        assert_eq!(check(None).0, Some(true));
         assert_eq!(
-            state.assets_status_text,
-            "Viewer assets: Missing (model files are missing)"
+            check(Some("model files are missing".to_owned())),
+            (
+                Some(false),
+                "The viewer needs them. They take about 260 MB on disk.".to_owned()
+            )
         );
     }
 }

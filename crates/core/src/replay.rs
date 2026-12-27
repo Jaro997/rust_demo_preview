@@ -5,11 +5,13 @@
 //! checkpoints, auxiliary logs, player catalog, and terrain.
 //! [`export_demo_to_replay`] builds an archive from a demo.
 //! [`LiveReplay`] plays a demo without an archive.
+//! [`demo_overview`] sums up what happened in a demo.
 //! [`pack_demo`] stores a demo in one small file, and [`PackFile`] reads it.
 mod archive;
 mod driver;
 mod error;
 mod export;
+mod overview;
 mod pack;
 mod paths;
 mod players;
@@ -22,4 +24,5 @@ pub use error::{ArchiveError, PipelineError, QueryError, ReplayError};
 pub use export::{
     ExportProgress, ExportSummary, LiveReplay, LiveTerrain, LiveTerrainPart, export_demo_to_replay,
 };
+pub use overview::{DemoOverview, Events, Explosives, Person, RaidSpot, demo_overview};
 pub use pack::{PackContents, PackFile, PackSummary, PackedDemo, Restored, is_pack, pack_demo};

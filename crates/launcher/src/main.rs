@@ -3,7 +3,8 @@
 //! A first `--cli` argument forwards every later argument to the parser
 //! command line. Without it, the process starts the desktop window.
 //!
-//! A first `--serve` argument starts only the viewer server; see [`serve`].
+//! A first `--serve` argument starts only the viewer server; see [`serve`]. A first
+//! `--rpc` argument answers the requests of the launcher page; see [`bridge`].
 //!
 //! The `--cli` mode is internal. The launcher starts itself as a child process
 //! in this mode to run the parser, so the release needs one executable. It is
@@ -16,6 +17,8 @@
 compile_error!("the launcher is Windows-only");
 
 mod args;
+mod bridge;
+mod display;
 mod jobs;
 mod keep;
 mod launch;
@@ -35,7 +38,7 @@ use std::ffi::OsString;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
 /// Title of the startup error dialog.
-const ERROR_TITLE: &str = "Rust Demo Preview Launcher";
+const ERROR_TITLE: &str = "Rust Demo Preview";
 
 /// Attaches the parent terminal console so CLI output is visible in the GUI subsystem.
 #[cfg(windows)]
@@ -62,6 +65,7 @@ fn main() {
             attach_parent_console();
             std::process::exit(serve::run(&options));
         }
+        launch::LaunchMode::Bridge => std::process::exit(bridge::run()),
         launch::LaunchMode::Gui => {
             if let Err(error) = window::run() {
                 rfd::MessageDialog::new()

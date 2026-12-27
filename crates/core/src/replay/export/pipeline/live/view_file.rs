@@ -45,10 +45,26 @@ pub(crate) struct ViewIndex {
     pub(crate) events: Vec<Block>,
     /// Metadata, heights, and surface.
     pub(crate) terrain: Option<[Block; 3]>,
+    /// Ground part of the terrain. Files from before it do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ground: Option<Block>,
+    /// The activity rows hold every death. Files from before this field miss
+    /// most deaths after the first one of a player.
+    #[serde(default)]
+    pub(crate) all_deaths: bool,
 }
 
-/// Version of the view section.
-pub(crate) const VIEW_VERSION: u32 = 1;
+/// Version of the view section that this program writes. Version 2 can hold
+/// `signal.event` rows and `player.appearance`, version 3 the `emote` component,
+/// version 4 the `environment` component; the layout is the same.
+const VIEW_VERSION: u32 = 4;
+
+impl ViewIndex {
+    /// True when this program can read the section. It reads every version so far.
+    pub(crate) fn is_readable(&self) -> bool {
+        (1..=VIEW_VERSION).contains(&self.version)
+    }
+}
 
 #[derive(Serialize)]
 struct VersionTable {
@@ -141,16 +157,22 @@ impl LiveReplay {
             LiveTerrainPart::Metadata,
             LiveTerrainPart::Heights,
             LiveTerrainPart::Surface,
+            LiveTerrainPart::Ground,
         ]
         .into_par_iter()
         .filter_map(|part| Some((part, self.terrain(part)?)))
         .map(|(part, bytes)| match part {
             LiveTerrainPart::Heights => block(&pack_heights(&bytes)),
-            LiveTerrainPart::Metadata | LiveTerrainPart::Surface => block(&bytes),
+            LiveTerrainPart::Metadata | LiveTerrainPart::Surface | LiveTerrainPart::Ground => {
+                block(&bytes)
+            }
         })
         .collect::<io::Result<Vec<_>>>()
         .map_err(file)?;
-        let terrain = out.append(&terrain).map_err(file)?.try_into().ok();
+        let mut terrain = out.append(&terrain).map_err(file)?;
+        // The ground part comes last, and only with the other three.
+        let ground = (terrain.len() > 3).then(|| terrain.pop()).flatten();
+        let terrain = terrain.try_into().ok();
         let (states, versions) = self.write_versions(out)?;
         let updates = lines.join("\n") + "\n";
         let updates = block(updates.as_bytes()).map_err(file)?;
@@ -168,6 +190,8 @@ impl LiveReplay {
             states,
             events,
             terrain,
+            ground,
+            all_deaths: true,
         }))
     }
 

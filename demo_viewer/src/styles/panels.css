@@ -1,0 +1,92 @@
+/* ---------------------- panels ---------------------- */
+
+.panel { background: var(--panel); border: 1px solid var(--line-soft); }
+
+/* Two columns. A column takes no clicks where it has no panel. */
+.left-column,
+.right-column {
+  position: fixed;
+  z-index: 10;
+  top: 48px;
+  bottom: 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+.left-column { left: var(--edge); width: 264px; }
+.left-column.with-table { width: 640px; }
+.right-column { right: var(--edge); width: 372px; }
+.left-column > .panel,
+.right-column > .panel { position: relative; display: flex; flex-direction: column; min-height: 0; pointer-events: auto; }
+/* A click between two panels is no click into the picture. */
+.left-column > .panel::after,
+.right-column > .panel::after { content: ""; position: absolute; z-index: -1; inset: -7px 0 -9px; }
+.right-column > .player-card { flex: none; margin-top: auto; }
+/* The F1 sheet has the place of all panels. They keep their state. */
+.left-column.behind > .panel,
+.right-column.behind > .panel { visibility: hidden; }
+
+/* The strip between a part and the edge of the screen belongs to that part, so a mouse
+   thrown against the edge hits it. Nothing of this is visible. */
+.left-column > .panel::before,
+.right-column > .panel::before { content: ""; position: absolute; top: 0; bottom: 0; width: var(--edge); }
+.left-column > .panel::before { left: calc(-1px - var(--edge)); }
+.right-column > .panel::before { right: calc(-1px - var(--edge)); }
+.playbar::before { content: ""; position: absolute; z-index: -1; inset: 0 calc(-1px - var(--edge)) calc(-1px - var(--edge)); }
+.playbar > button,
+.playbar > .track { position: relative; }
+.playbar > button::before,
+.playbar > .track::before { content: ""; position: absolute; inset: 0 0 -21px; }
+.playbar > button:first-child::before { left: -21px; }
+.playbar > button:last-child::before { right: -22px; }
+
+/* Numbers of the picture, for those who switched them on. */
+.numbers { width: max-content; max-width: 190px; margin: auto 0 2px; padding: 3px 8px; font: 11px/16px var(--mono); white-space: pre; color: var(--text-dim); background: var(--panel); }
+.numbers button { pointer-events: auto; }
+.numbers button:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.numbers input[type="text"] { display: block; width: 174px; height: 16px; padding: 0 4px; font: inherit; pointer-events: auto; }
+
+.panel-head { flex: none; display: flex; align-items: center; gap: 8px; height: 34px; }
+.panel-head h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+h2 { font-size: 14px; font-weight: 700; }
+h3 { font-size: 12px; font-weight: 700; color: var(--text-dim); margin: 10px 0 5px; }
+.muted { color: var(--text-dimmer); padding: 6px 0; }
+
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; }
+.kv .k { color: var(--text-dim); }
+.kv .v { overflow-wrap: anywhere; }
+
+.group > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.group > summary::-webkit-details-marker { display: none; }
+.group > summary::before {
+  content: "";
+  border: solid transparent;
+  border-width: 4px 0 4px 5px;
+  border-left-color: currentcolor;
+}
+.group[open] > summary::before { transform: rotate(90deg); }
+.group > summary:hover { color: var(--text); }
+.count { font-family: var(--mono); font-weight: 400; color: var(--text-dimmer); }
+
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #45484e; }
+::-webkit-scrollbar-thumb:hover { background: var(--line); }
+
+@media (max-width: 1239px) {
+  .left-column { width: 240px; }
+  .right-column { width: 320px; }
+  .left-column.behind { visibility: hidden; }
+}

@@ -51,6 +51,7 @@ pub(crate) const GRADES: &[(u8, &str)] = &[
 ///
 /// The game reports a skin item id; the GLB stem of a building uses the token.
 pub(crate) const SKINS: &[(&str, &str)] = &[
+    ("2", "gingerbread"),
     ("10220", "adobe"),
     ("10221", "container"),
     ("10223", "brick"),
@@ -59,6 +60,7 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("10326", "jungle"),
     ("10430", "spacestation"),
     ("10472", "crypt"),
+    ("10566", "scrapking"),
 ];
 
 /// Building piece name to GLB stem templates (`{g}` is the grade/skin token).
@@ -182,6 +184,8 @@ pub(crate) const BOAT_BUILDINGS: &[(&str, &str)] = &[
 /// An alias names a model whose stem differs from the prefab name.
 pub(crate) const ALIASES: &[(&str, &str)] = &[
     ("sofaseat", "Deployable/Sofa/sofa.deployed.glb"),
+    // Something that lies on the ground. The recording does not tell the viewer what it is.
+    ("generic_world", "misc/burlap sack/burlapsack.glb"),
     ("rocket_heli", "Ammo/Rocket/rocket_basic.glb"),
     ("rocket_heli_airburst", "Ammo/Rocket/rocket_basic.glb"),
     ("rocket_heli_napalm", "Ammo/Rocket/rocket_basic.glb"),

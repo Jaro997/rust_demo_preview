@@ -10,11 +10,11 @@ mod shard;
 pub(crate) mod test_helpers;
 mod writer;
 
+pub(crate) use pipeline::ViewIndex;
 #[cfg(test)]
 pub(crate) use pipeline::test_demo;
 pub use pipeline::{ExportProgress, LiveReplay, LiveTerrain, LiveTerrainPart};
 use pipeline::{PendingTerrain, PipelineInput, join_stage, run_export_pipeline};
-pub(crate) use pipeline::{VIEW_VERSION, ViewIndex};
 
 use std::path::Path;
 use std::sync::Arc;

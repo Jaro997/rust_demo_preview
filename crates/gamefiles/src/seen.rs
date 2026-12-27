@@ -15,7 +15,27 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Factor for models that nobody measured. Three of four levels need less.
-pub(crate) const UNMEASURED: f64 = 4.0;
+const UNMEASURED: f64 = 4.0;
+
+/// Factor for the map: rocks, trees, and the pieces of monuments. The game itself swaps
+/// their meshes at a fraction of the distance that this allows.
+const LANDSCAPE: f64 = 2.0;
+
+/// True for a model that is a part of the map.
+fn is_landscape(path: &str) -> bool {
+    path.is_empty()
+        || path.starts_with("assets/bundled/prefabs/autospawn/")
+        || path.starts_with("assets/content/nature/")
+}
+
+/// Factor on the game's own error for a model without measured ones.
+pub(crate) fn factor(path: &str) -> f64 {
+    if is_landscape(path) {
+        LANDSCAPE
+    } else {
+        UNMEASURED
+    }
+}
 
 const TABLE: &str = include_str!("../data/levels.txt");
 
@@ -43,11 +63,15 @@ static ROWS: LazyLock<HashMap<&'static str, Row>> =
     LazyLock::new(|| TABLE.lines().filter_map(row).collect());
 
 /// Measured errors in metres of every level after the first one, `None` for a level
-/// to leave out. No result for a model that is new or differs from the measured one.
+/// to leave out. No result for a model that is new or differs from the measured one,
+/// or for a part of the map, where so much detail would cost too many triangles.
 pub(crate) fn errors(
     path: &str,
     triangles: impl Iterator<Item = usize>,
 ) -> Option<&'static [Option<f64>]> {
+    if is_landscape(path) {
+        return None;
+    }
     let row = ROWS.get(path)?;
     let same = row.triangles.iter().copied().eq(triangles);
     (same && row.errors.len() + 1 == row.triangles.len()).then_some(&row.errors)
@@ -68,11 +92,21 @@ mod tests {
 
     #[test]
     fn a_changed_model_has_no_measured_errors() {
-        let (path, row) = ROWS.iter().next().expect("a row");
+        let mut rows = ROWS.iter();
+        let (path, row) = rows.find(|(path, _)| !is_landscape(path)).expect("a row");
         let same = || row.triangles.iter().copied();
         assert!(errors(path, same()).is_some());
         assert!(errors(path, same().map(|number| number + 1)).is_none());
         assert!(errors(path, same().skip(1)).is_none());
         assert!(errors("unknown", same()).is_none());
+    }
+
+    #[test]
+    fn the_map_has_a_milder_factor() {
+        let rock = "assets/bundled/prefabs/autospawn/decor/rock";
+        assert!(factor(rock) < factor("assets/prefabs/building/door"));
+        for (path, row) in ROWS.iter().filter(|(path, _)| is_landscape(path)) {
+            assert!(errors(path, row.triangles.iter().copied()).is_none());
+        }
     }
 }

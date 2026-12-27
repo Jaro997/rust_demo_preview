@@ -5,8 +5,8 @@
 use super::diagnostics::{DecodeCoverage, DecoderSession};
 use super::entity::{decode_entities, entity_clear_list};
 use super::messages::{
-    decode_console, decode_convar, decode_effect, decode_flags, decode_group, decode_position,
-    decode_remove, decode_rpc, decode_sync, decode_tick, decode_token,
+    RpcBody, decode_console, decode_convar, decode_effect, decode_flags, decode_group,
+    decode_position, decode_remove, decode_rpc, decode_sync, decode_tick, decode_token,
 };
 use super::observation::{EntityUpdate, Observation, ObservationBody, StatPayload};
 use super::packet::PacketType;
@@ -440,15 +440,24 @@ impl Decoder {
                     raw_type: Some(input.raw),
                 })
             })?;
-            out.push(Observation {
-                t_ms: input.t_ms,
-                source: input.source(),
-                body: ObservationBody::Entity(EntityUpdate {
+            let body = match primary.body {
+                RpcBody::Inventory(update) => ObservationBody::Entity(EntityUpdate {
                     network,
                     components: None,
                     clear: Vec::new(),
-                    inventory_update: Some(primary.update),
+                    inventory_update: Some(update),
                 }),
+                RpcBody::ModelState(model) => ObservationBody::ModelState {
+                    network,
+                    state: model,
+                },
+                RpcBody::Signal(payload) => ObservationBody::Signal { network, payload },
+                RpcBody::Emote(change) => ObservationBody::Emote { network, change },
+            };
+            out.push(Observation {
+                t_ms: input.t_ms,
+                source: input.source(),
+                body,
             });
         }
         Ok(())

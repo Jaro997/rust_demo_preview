@@ -265,6 +265,30 @@ pub(crate) enum Commands {
         #[command(flatten)]
         reporting: ProgressArgs,
     },
+    /// Sum up a demo: recorder, team, players, deaths, chat, and explosives over
+    /// time.
+    Summary {
+        /// Demo or `.rustpack` file to read.
+        input: PathBuf,
+        /// Output file; omitted or '-' writes to standard output.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        reporting: ProgressArgs,
+    },
+    /// Draw a small picture of a map file, with north up.
+    MapPicture {
+        /// Map file to read.
+        input: PathBuf,
+        /// PNG file to write.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Pixels on each edge, 1 to 1024.
+        #[arg(long, default_value_t = 384)]
+        side: usize,
+        #[command(flatten)]
+        reporting: ProgressArgs,
+    },
     /// Find the map of a demo, or download it.
     Map {
         /// Demo to read.
@@ -353,6 +377,8 @@ impl Cli {
             | Commands::Chat { reporting, .. }
             | Commands::Snapshot { reporting, .. }
             | Commands::Inspect { reporting, .. }
+            | Commands::Summary { reporting, .. }
+            | Commands::MapPicture { reporting, .. }
             | Commands::Map { reporting, .. }
             | Commands::Trim { reporting, .. } => reporting,
             Commands::Assets { command } => match command {

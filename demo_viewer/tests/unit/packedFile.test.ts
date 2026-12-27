@@ -7,6 +7,7 @@ import { LiveArchive } from '../../src/replay/liveArchive.ts';
 import { fileSource, PackedFile, unpackEvents, unpackHeights } from '../../src/replay/packedFile.ts';
 import type { ReplaySource } from '../../src/replay/source.ts';
 import type { ReplayEvent } from '../../src/replay/types.ts';
+import { groundSample } from './groundSample.ts';
 import { LiveServer, SESSION } from './liveServer.ts';
 
 const bytesOf = (name: string): Uint8Array<ArrayBuffer> => new Uint8Array(readFileSync(new URL(`../../../crates/core/tests/fixtures/${name}`, import.meta.url)));
@@ -87,10 +88,28 @@ test('a wrong pack file gives a clear message', async () => {
   await assert.rejects(open(pack.slice(0, -1)), /incomplete/);
   await assert.rejects(open(pack.slice(0, 20)), /incomplete/);
   await assert.rejects(open(await withIndex(index => { index.view = null; })), /Restore the \.dem file/);
-  await assert.rejects(open(await withIndex(index => { if (index.view) index.view.version = 2; })), /newer Rust Demo Preview/);
+  await assert.rejects(open(await withIndex(index => { if (index.view) index.view.version = 5; })), /newer Rust Demo Preview/);
   await assert.rejects(open(await withIndex(index => { if (index.view) index.view.events[0][2] = 2 ** 40; })), /damaged/);
   await assert.rejects(open(await withIndex(index => { if (index.view) index.view.events[0][0] = pack.length; })), /damaged/);
-  assert.ok(await open(await withIndex(() => undefined)));
+  // The fixture is of version 1, from before the signals, emotes, and the time of the day.
+  for (const known of [1, 2, 3, 4]) assert.ok(await open(await withIndex(index => { if (index.view) index.view.version = known; })));
+});
+
+test('the ground part of a pack file is optional', async () => {
+  const stored = async (bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  const block = await stored(groundSample()), footer = new DataView(pack.slice(-24).buffer), at = Number(footer.getBigUint64(0, true));
+  const index = JSON.parse(new TextDecoder().decode(await gunzip(pack))) as { view: { ground?: number[] } };
+  const open = async (ground?: number[]): Promise<PackedFile> => {
+    const raw = new TextEncoder().encode(JSON.stringify({ ...index, view: { ...index.view, ...(ground ? { ground } : {}) } })), packed = await stored(raw), end = new DataView(footer.buffer.slice(0));
+    end.setBigUint64(0, BigInt(at + block.length), true);
+    end.setUint32(8, packed.length, true);
+    end.setUint32(12, raw.length, true);
+    return PackedFile.open(fileSource(new Blob([pack.slice(0, at), block, packed, end])));
+  };
+  assert.equal(await (await open()).ground(), null, 'a file from before the ground part');
+  assert.deepEqual(await (await open([at, block.length, groundSample().length])).ground(), groundSample());
+  await assert.rejects(open([at, block.length + 1, 100]), /damaged/);
+  await assert.rejects(open([at, block.length, 2 ** 40]), /damaged/);
 });
 
 test('a damaged pack file is an error or plays, and never hangs', async () => {

@@ -17,12 +17,12 @@ use crate::GameAssets;
 use crate::chain::{self, Level};
 use crate::error::{GameFilesError, Result};
 use crate::graph::{AssetRef, Graph};
-use crate::material::{Look, Mode};
+use crate::material::{FlatPaint, Look, Mode};
 use crate::matrix::{self, Matrix};
 use crate::mesh::{HEADER_BYTES, Header, Mesh, Primitive, Semantic};
 use crate::scene::{Renderer, renderers};
 use crate::seen;
-use crate::store::{Entry, Guid, Kind};
+use crate::store::{Entry, Guid, Kind, hex};
 
 /// Magic of the model files.
 const OUTPUT_MAGIC: [u8; 4] = *b"RDPM";
@@ -83,6 +83,9 @@ struct Document<'a> {
     max: [f32; 3],
     levels: &'a [Detail],
     materials: Vec<&'a Look>,
+    /// GUID of each material, by which a skin names those that it replaces.
+    #[serde(rename = "materialIds")]
+    material_ids: Vec<String>,
     parts: Vec<PartRecord>,
 }
 
@@ -114,6 +117,8 @@ struct PartRecord {
 /// Geometry that shares one material.
 #[derive(Default)]
 struct Part {
+    /// Zero for a colour that no material of the game stands for.
+    material: Guid,
     positions: Vec<[f32; 3]>,
     normals: Vec<[i16; 4]>,
     uvs: Vec<[f32; 2]>,
@@ -129,7 +134,7 @@ struct Part {
     clippy::cast_possible_truncation,
     reason = "vertex data has single precision"
 )]
-fn narrow(value: f64) -> f32 {
+pub(crate) fn narrow(value: f64) -> f32 {
     value as f32
 }
 
@@ -138,7 +143,7 @@ fn narrow(value: f64) -> f32 {
     clippy::cast_possible_truncation,
     reason = "a unit vector component times 32767 fits"
 )]
-fn unit_to_i16(value: f64) -> i16 {
+pub(crate) fn unit_to_i16(value: f64) -> i16 {
     (value.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
@@ -148,7 +153,7 @@ fn unit_to_i16(value: f64) -> i16 {
     clippy::cast_sign_loss,
     reason = "the value is clamped to the range of a byte"
 )]
-fn unit_to_u8(value: f32) -> u8 {
+pub(crate) fn unit_to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -265,6 +270,18 @@ struct Skin<'a> {
     bones: Vec<Matrix>,
 }
 
+/// Leave out the triangles that another bone moves most.
+fn keep_bones(corners: &[u32], skin: &Skin<'_>, only: &[bool]) -> Vec<u32> {
+    let keeps = |corner: u32| {
+        let vertex = usize::try_from(corner).ok();
+        let bone = vertex.and_then(|vertex| skin.main_bone(vertex));
+        bone.and_then(|bone| only.get(bone)) == Some(&true)
+    };
+    let triangles = corners.as_chunks::<3>().0.iter();
+    let kept = triangles.filter(|triangle| keeps(triangle[0]));
+    kept.flatten().copied().collect()
+}
+
 impl<'a> Skin<'a> {
     fn new(mesh: &'a Mesh, bones: &[Matrix]) -> Option<Self> {
         mesh.stream(Semantic::Weights)?;
@@ -278,6 +295,18 @@ impl<'a> Skin<'a> {
                 .map(|(bone, pose)| matrix::multiply(bone, pose))
                 .collect(),
         })
+    }
+
+    /// The bone with the largest weight.
+    fn main_bone(&self, vertex: usize) -> Option<usize> {
+        let weights = self.mesh.read(self.mesh.stream(Semantic::Weights)?, vertex);
+        let bones = self
+            .mesh
+            .bone_numbers(self.mesh.stream(Semantic::Bones)?, vertex);
+        let pairs = weights.into_iter().zip(bones);
+        pairs
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, bone)| bone)
     }
 
     fn transform(&self, vertex: usize) -> Option<Matrix> {
@@ -320,12 +349,10 @@ impl Part {
         numbers: &mut [u32],
         place: impl Fn(usize) -> Matrix,
         look: &Look,
+        plain: Option<&FlatPaint>,
     ) -> Result<Vec<u32>> {
         const DAMAGED: GameFilesError = GameFilesError::Damaged("the triangles of a mesh");
-        let wants_uv1 = look
-            .layers
-            .iter()
-            .any(|layer| layer.mask_second || layer.map_second);
+        let wants_uv1 = look.wants_second_uv();
         let first = self.positions.len();
         let mut out = Vec::with_capacity(corners.len());
         for corner in corners {
@@ -350,12 +377,17 @@ impl Part {
                 }
                 if look.vertex_colors {
                     let (tint, fade) = look.vertex_parts;
+                    let plain = plain.map(|paint| shell_color(paint.at(own.color)));
                     self.colors.push(std::array::from_fn(|channel| {
                         let used = if channel < 3 { tint } else { fade };
-                        if used { own.color[channel] } else { 255 }
+                        match plain {
+                            Some(plain) => plain[channel],
+                            None if used => own.color[channel],
+                            None => 255,
+                        }
                     }));
                 }
-                if !look.layers.is_empty() {
+                if look.is_painted() {
                     self.paints.push(own.color);
                 }
             }
@@ -681,7 +713,10 @@ impl<'a> Builder<'a> {
                 } in self.slots(stage)?
                 {
                     let part = parts.of(&material, &look);
-                    let corners = source.corners(submesh)?;
+                    let mut corners = source.corners(submesh)?;
+                    if let Some((skin, only)) = skin.as_ref().zip(renderer.only.as_ref()) {
+                        corners = keep_bones(&corners, skin, only);
+                    }
                     if corners.is_empty() {
                         // A reduced mesh drops a submesh that became too small. The
                         // finer triangles stay then, so no part disappears.
@@ -693,7 +728,7 @@ impl<'a> Builder<'a> {
                         .entry((part, source.vertices_key()))
                         .or_insert_with(|| vec![UNUSED; source.vertices()]);
                     let part_data = &mut parts.list[part].1;
-                    let corners = part_data.add(source, &corners, numbers, place, &look)?;
+                    let corners = part_data.add(source, &corners, numbers, place, &look, None)?;
                     now.push((slot, part, corners));
                 }
                 painted = now;
@@ -705,6 +740,55 @@ impl<'a> Builder<'a> {
                     levels.resize_with(stages.len(), Vec::new);
                 }
                 levels[level].extend_from_slice(corners);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a renderer to a shell.
+    fn add_plain(
+        &mut self,
+        planned: &Planned<'_>,
+        errors: &[f64],
+        plain: &Look,
+        part: &mut Part,
+    ) -> Result<()> {
+        let renderer = planned.renderer;
+        let Some(stages) = self.sources(planned, errors)? else {
+            return Ok(());
+        };
+        let skin = match &stages[0].source {
+            Source::Mesh { vertices, .. } => Skin::new(vertices, &renderer.bones),
+            Source::Primitive(_) => None,
+        };
+        let place = |vertex: usize| {
+            skin.as_ref()
+                .and_then(|skin| skin.transform(vertex))
+                .unwrap_or(renderer.transform)
+        };
+        let mut numbers: HashMap<(usize, *const ()), Vec<u32>> = HashMap::new();
+        for (level, stage) in stages.iter().enumerate() {
+            for slot in self.slots(stage)? {
+                let mut paint = self.game.flat_paint(&slot.look)?;
+                if paint.base[3] < SHELL_COVER {
+                    continue;
+                }
+                // Glass counts as a wall. Leaves and grids let some of the view through.
+                if slot.look.mode != Mode::Mask {
+                    paint.base[3] = 1.0;
+                }
+                let corners = stage.source.corners(slot.submesh)?;
+                let numbers = numbers
+                    .entry((slot.index, stage.source.vertices_key()))
+                    .or_insert_with(|| vec![UNUSED; stage.source.vertices()]);
+                let corners =
+                    part.add(&stage.source, &corners, numbers, place, plain, Some(&paint))?;
+                let out = &mut part.levels[level];
+                if slot.look.double_sided {
+                    let back = corners.as_chunks::<3>().0.iter();
+                    out.extend(back.flat_map(|&[a, b, c]| [a, c, b]));
+                }
+                out.extend(corners);
             }
         }
         Ok(())
@@ -751,7 +835,11 @@ struct Parts {
 impl Parts {
     fn of(&mut self, material: &Guid, look: &Arc<Look>) -> usize {
         *self.by_material.entry(*material).or_insert_with(|| {
-            self.list.push((Arc::clone(look), Part::default()));
+            let part = Part {
+                material: *material,
+                ..Part::default()
+            };
+            self.list.push((Arc::clone(look), part));
             self.list.len() - 1
         })
     }
@@ -795,7 +883,7 @@ fn levels(planned: &[Planned<'_>], coarseness: f64, path: &str) -> Vec<ModelLeve
             let seen = match &measured {
                 _ if number == 0 => own,
                 Some(measured) => (*measured.get(number - 1)?)?,
-                None => own * seen::UNMEASURED,
+                None => own * seen::factor(path),
             };
             finer = finer.max(seen);
             Some(ModelLevel {
@@ -805,6 +893,118 @@ fn levels(planned: &[Planned<'_>], coarseness: f64, path: &str) -> Vec<ModelLeve
             })
         })
         .collect()
+}
+
+/// Answers how large a renderer is without loading its mesh.
+pub(crate) struct Shapes<'a>(Builder<'a>);
+
+impl<'a> Shapes<'a> {
+    pub(crate) fn new(game: &'a GameAssets) -> Self {
+        Self(Builder::new(game))
+    }
+
+    /// Middle and radius of the mesh in its own frame. `None` when it shows nothing.
+    pub(crate) fn sphere(&mut self, renderer: &Renderer) -> Result<Option<([f64; 3], f64)>> {
+        let mut visible = false;
+        for material in renderer.materials.iter().flatten() {
+            visible |= self.0.game.look(material)?.is_some();
+        }
+        if !visible {
+            return Ok(None);
+        }
+        let (guid, file) = &renderer.mesh;
+        if Primitive::is_builtin(guid) {
+            // The largest one is the plane of ten by ten metres.
+            let radius = if *file == PLANE { 7.1 } else { 1.2 };
+            return Ok(Some(([0.0; 3], radius)));
+        }
+        let headers = self.0.headers(guid)?;
+        let base = headers
+            .iter()
+            .find(|(header, _)| header.file_id == *file && !header.generated);
+        Ok(base.map(|(header, _)| {
+            let extent = header.extent.map(f64::from);
+            let radius = extent.iter().map(|v| v * v).sum::<f64>().sqrt();
+            (header.center.map(f64::from), radius)
+        }))
+    }
+}
+
+/// Unity's number of the built-in plane.
+const PLANE: i64 = 10209;
+/// Allowed errors of the levels of a shell, in metres.
+const SHELL_ERRORS: [f64; 3] = [0.6, 1.8, 5.0];
+/// Vertex colour of a shell: roots of linear light, and the cover.
+fn shell_color([red, green, blue, cover]: [f32; 4]) -> [u8; 4] {
+    let [red, green, blue] = [red, green, blue].map(|value| value.max(0.0).sqrt());
+    [red, green, blue, cover].map(unit_to_u8)
+}
+
+/// Radius in metres that a mesh needs to count in each level of a shell.
+const SHELL_SIZES: [f64; 3] = [1.4, 3.0, 8.0];
+/// Opacity that a surface needs to count in a shell.
+const SHELL_COVER: f32 = 0.15;
+
+/// The whole prefab as one part with a plain colour for each material: roots of
+/// linear red, green, and blue, which keep dark shades apart with eight bits.
+pub(crate) fn shell(game: &GameAssets, renderers: &[Renderer], finest: usize) -> Result<Model> {
+    let finest = finest.min(SHELL_ERRORS.len() - 1);
+    let errors = &SHELL_ERRORS[finest..];
+    let plain = Arc::new(Look {
+        vertex_colors: true,
+        color: [1.0; 4],
+        ..Look::unknown()
+    });
+    let mut builder = Builder::new(game);
+    let mut sizes = Shapes::new(game);
+    let mut part = Part::default();
+    part.levels.resize_with(errors.len(), Vec::new);
+    for renderer in renderers {
+        let Some((_, radius)) = sizes.sphere(renderer)? else {
+            continue;
+        };
+        let radius = radius * matrix::largest_scale(&renderer.transform);
+        let used = SHELL_SIZES[finest..]
+            .iter()
+            .take_while(|size| radius >= **size)
+            .count();
+        if used == 0 {
+            continue;
+        }
+        let planned = builder.plan(renderer)?;
+        if let Err(error) = builder.add_plain(&planned, &errors[..used], &plain, &mut part) {
+            if !matches!(error, GameFilesError::Damaged(_)) {
+                return Err(error);
+            }
+            builder.notes.push(format!("{}: {error}", renderer.name));
+        }
+    }
+    let vertices = part.positions.len();
+    if part.levels[0].is_empty() {
+        if finest > 0 {
+            // Every part is too small for the coarse levels.
+            return shell(game, renderers, finest - 1);
+        }
+        return Err(GameFilesError::Empty);
+    }
+    if vertices > MAX_VERTICES {
+        return Err(GameFilesError::TooLarge("a model"));
+    }
+    let mut levels: Vec<ModelLevel> = part
+        .levels
+        .iter()
+        .zip(errors)
+        .map(|(corners, &error)| ModelLevel {
+            allowed: error,
+            seen: error,
+            triangles: corners.len() / 3,
+        })
+        .collect();
+    while levels.last().is_some_and(|level| level.triangles == 0) {
+        levels.pop();
+        part.levels.pop();
+    }
+    Ok(finish(&[(plain, part)], vertices, &levels, builder))
 }
 
 /// True when at least one mesh of a prefab exists and has a visible material.
@@ -832,7 +1032,16 @@ pub(crate) fn draws(game: &GameAssets, prefab: &Entry) -> Result<bool> {
 /// `path` finds the measured errors of the levels.
 pub(crate) fn build(game: &GameAssets, path: &str, prefab: &Entry, finest: usize) -> Result<Model> {
     let data = game.store.read(prefab)?;
-    let renderers = renderers(&Graph::parse(&data)?);
+    join(game, path, &renderers(&Graph::parse(&data)?), finest)
+}
+
+/// Build one model of these renderers.
+pub(crate) fn join(
+    game: &GameAssets,
+    path: &str,
+    renderers: &[Renderer],
+    finest: usize,
+) -> Result<Model> {
     if renderers.is_empty() {
         return Err(GameFilesError::Empty);
     }
@@ -864,6 +1073,21 @@ pub(crate) fn build(game: &GameAssets, path: &str, prefab: &Entry, finest: usize
         }
         return Ok(finish(&parts, vertices, levels, builder));
     }
+}
+
+/// The head of a file for the viewer: everything up to its binary data.
+pub(crate) fn file(magic: [u8; 4], version: u32, document: &impl Serialize) -> Vec<u8> {
+    let mut text = serde_json::to_vec(document).expect("plain data always serializes");
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let mut bytes = Vec::with_capacity(16 + text.len());
+    bytes.extend(magic);
+    bytes.extend(version.to_le_bytes());
+    bytes.extend(u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
+    bytes.extend([0; 4]);
+    bytes.extend(text);
+    bytes
 }
 
 fn bounds(parts: &[(Arc<Look>, Part)]) -> ([f64; 3], [f64; 3]) {
@@ -908,18 +1132,10 @@ fn finish(
         max: max.map(narrow),
         levels: &levels,
         materials: parts.iter().map(|(look, _)| look.as_ref()).collect(),
+        material_ids: parts.iter().map(|(_, part)| hex(&part.material)).collect(),
         parts: records,
     };
-    let mut text = serde_json::to_vec(&document).expect("plain data always serializes");
-    while !text.len().is_multiple_of(4) {
-        text.push(b' ');
-    }
-    let mut bytes = Vec::with_capacity(16 + text.len() + data.len());
-    bytes.extend(OUTPUT_MAGIC);
-    bytes.extend(OUTPUT_VERSION.to_le_bytes());
-    bytes.extend(u32::try_from(text.len()).unwrap_or(u32::MAX).to_le_bytes());
-    bytes.extend([0; 4]);
-    bytes.extend(text);
+    let mut bytes = file(OUTPUT_MAGIC, OUTPUT_VERSION, &document);
     bytes.extend(data);
     let mut textures: Vec<String> = parts
         .iter()

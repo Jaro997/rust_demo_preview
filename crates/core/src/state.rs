@@ -10,7 +10,7 @@ pub(crate) mod test_helpers;
 mod world;
 
 pub(crate) use crate::contract::CheckpointRecord;
-pub(crate) use activity::derive_activity;
+pub(crate) use activity::{DeathRule, derive_activity, derive_activity_by};
 #[cfg(test)]
 pub(crate) use normalizer::CollectSink;
 pub(crate) use normalizer::{CatalogSink, DiscardSink, Normalizer, Sink, TransformPatch};

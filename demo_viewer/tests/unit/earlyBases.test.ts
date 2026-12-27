@@ -151,6 +151,8 @@ test('the setting and the view toggles act at once', async () => {
   const drawn = (): number => group.children.reduce((sum, child) => sum + child.children.reduce((n, mesh) => n + ((mesh as THREE.InstancedMesh).count ?? 0), (child as THREE.InstancedMesh).count ?? 0), 0);
   const without = drawn();
   layer.setView(view());
+  assert.equal(drawn(), without, 'no box stands in for a model that loads');
+  await tick();
   assert.ok(drawn() > without, 'buildings show again');
   layer.setView({ ...view(), earlyBases: false });
   assert.equal(group.children.length, 0);

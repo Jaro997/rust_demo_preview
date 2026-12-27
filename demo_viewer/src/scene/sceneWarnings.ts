@@ -35,6 +35,8 @@ export class SceneWarnings {
     this.rotated.clear();
   }
 
+  has(entity: string): boolean { return this.byEntity.has(entity); }
+
   clearEntity(entity: string): void {
     const list = this.byEntity.get(entity);
     if (!list) return;

@@ -6,23 +6,27 @@
 //! The baseline burst re-writes the pre-window state at `t = 0`, in this order:
 //!
 //! 1. Every pre-window convar dump (`165`), verbatim.
-//! 2. Every pre-window entity delta (`145`), inventory RPC (`149`), and the
-//!    last position (`150`) of a network that is still live at `start_ms`, in
-//!    recorded order.
+//! 2. Every pre-window entity delta (`145`) and inventory RPC (`149`), the last
+//!    model state RPC (`149`), and the last position (`150`) of a network that
+//!    is still live at `start_ms`, in recorded order. The last cancel of an emote is
+//!    replayed, too: an entity delta can hold a looped emote, and only the cancel ends
+//!    it. The start of an emote is not state, because the entity delta after it holds a
+//!    looped one, and the others end by themselves.
 //! 3. The last pre-window flags (`163`) and sync (`168`) packet of each live
 //!    network.
 //!
 //! Every delta of an entity is replayed, not only its last one, so a partial
 //! delta chain rebuilds the entity. Position, flags, and sync are absolute
 //! samples: each packet holds the full value for its fields, so only the last
-//! one matters. The last position is replayed at its recorded point in the
-//! delta chain, so a later delta still wins rotation and parent while the
-//! position sample keeps the position. A removal (`146`) starts a new lifetime
+//! one matters. A model state RPC holds the whole model state. The last position
+//! and model state are replayed at their recorded point in the delta chain, so a
+//! later delta still wins rotation, parent, and model state while the position
+//! sample keeps the position. A removal (`146`) starts a new lifetime
 //! for its network, so an entity removed before the start does not appear and a
 //! reused network ID does not replay the earlier lifetime.
 //!
 //! Packets that are not state (chat, stats, effects, voice, console commands,
-//! group and connection tokens) are not replayed. A recorder tick (`155`) is
+//! signals, group and connection tokens) are not replayed. A recorder tick (`155`) is
 //! state, but it is not replayed: its transform, model state, and parent apply
 //! to the recorder only, and the replayed `145` and `150` packets already hold
 //! the recorder state. A tick-only entity therefore does not appear, and an
@@ -40,7 +44,7 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::decode::{Decoder, ObservationBody};
+use crate::decode::{Decoder, EmoteChange, ObservationBody};
 use crate::demo::{DemoReader, Header, RecordRef};
 use crate::state::{DiscardSink, Normalizer};
 
@@ -69,6 +73,10 @@ struct NetworkState {
     slots: Vec<usize>,
     /// Slot of the last position (`150`) packet, when one was seen.
     position_slot: Option<usize>,
+    /// Slot of the last model state RPC, when one was seen.
+    model_state_slot: Option<usize>,
+    /// Slot of the last cancel of an emote, when one was seen.
+    emote_cancel_slot: Option<usize>,
     flags: Option<Vec<u8>>,
     sync: Option<Vec<u8>>,
 }
@@ -82,7 +90,7 @@ pub(super) struct CopyPass<'a> {
     normalizer: Normalizer,
     sink: DiscardSink,
     convars: Vec<Vec<u8>>,
-    /// Delta, inventory, and position packets in recorded order; a removed
+    /// Delta, RPC, and position packets in recorded order; a removed
     /// lifetime clears its slots, so each packet is freed once.
     deltas: Vec<Option<StatePacket>>,
     /// Current lifetime state of each network.
@@ -142,12 +150,22 @@ impl<'a> CopyPass<'a> {
         let network = observations
             .iter()
             .find_map(|observation| observation_network(&observation.body));
+        let is_model_state = observations
+            .iter()
+            .any(|observation| matches!(observation.body, ObservationBody::ModelState { .. }));
+        let emote = observations.iter().find_map(|one| match one.body {
+            ObservationBody::Emote { change, .. } => Some(change),
+            _ => None,
+        });
         for observation in observations {
             self.normalizer.observe(observation, &mut self.sink)?;
         }
         let Some(network) = network else {
             return Ok(());
         };
+        if emote.is_some_and(|change| change != EmoteChange::Cancel) {
+            return Ok(());
+        }
         match record.raw_type {
             REMOVE_PACKET_TYPE => {
                 if let Some(state) = self.networks.remove(&network) {
@@ -164,13 +182,20 @@ impl<'a> CopyPass<'a> {
                 }));
                 let state = self.networks.entry(network).or_default();
                 state.slots.push(slot);
-                if record.raw_type == 150 {
-                    // Only the last position sample is replayed. It keeps the
-                    // recorded point in the delta chain, so a later delta still
-                    // wins rotation and parent.
-                    if let Some(previous) = state.position_slot.replace(slot) {
-                        self.deltas[previous] = None;
-                    }
+                // Only the last position and the last model state are replayed.
+                // They keep the recorded point in the delta chain, so a later
+                // delta still wins rotation, parent, and model state.
+                let last = if record.raw_type == 150 {
+                    Some(&mut state.position_slot)
+                } else if is_model_state {
+                    Some(&mut state.model_state_slot)
+                } else if emote.is_some() {
+                    Some(&mut state.emote_cancel_slot)
+                } else {
+                    None
+                };
+                if let Some(previous) = last.and_then(|last| last.replace(slot)) {
+                    self.deltas[previous] = None;
                 }
             }
             163 => self.networks.entry(network).or_default().flags = Some(packet_of(record)),
@@ -275,9 +300,10 @@ impl<'a> CopyPass<'a> {
 fn observation_network(body: &ObservationBody) -> Option<u64> {
     match body {
         ObservationBody::Entity(update) => Some(update.network.get()),
-        ObservationBody::Remove { network, .. } | ObservationBody::Position { network, .. } => {
-            Some(network.get())
-        }
+        ObservationBody::Remove { network, .. }
+        | ObservationBody::Position { network, .. }
+        | ObservationBody::ModelState { network, .. }
+        | ObservationBody::Emote { network, .. } => Some(network.get()),
         ObservationBody::Flags(payload) => Some(payload.target_id),
         ObservationBody::Sync(payload) => Some(payload.target_id),
         _ => None,

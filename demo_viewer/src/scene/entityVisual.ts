@@ -6,10 +6,12 @@ import { lockSocketPose, rendererMatrix, UNIT } from './poses.ts';
 import type { Pose } from './poses.ts';
 import type { Desired } from './modelBatches.ts';
 import type { EntityState, Vec3 } from '../replay/types.ts';
+import { colorClan } from '../clanColors.ts';
 import { clanColorHex } from '../utils.ts';
+import type { DoorLook } from './doors.ts';
 
 const WHITE = new THREE.Color(0xffffff);
-const SELECTED = new THREE.Color(0xffdd44);
+const SELECTED = new THREE.Color(0xefece3);
 const PROJECTILE = new THREE.Color(0xff9a3c);
 /** Proxy box centre height above the recorded position, in metres. */
 const PROXY_Y_OFFSET = 0.5;
@@ -42,6 +44,7 @@ export interface EntityVisual {
   prefabId: number | null;
   /** Renderer-space metres: native X is negated, Y and Z are unchanged. */
   position: Vec3 | null;
+  /** Clan whose colour the player has. */
   clanId: string | null;
   selected: boolean;
   proxy: boolean;
@@ -71,9 +74,15 @@ export interface VisualContext {
   modelReady: (model: string) => boolean;
   /** Load error of a model group, when its load failed. */
   modelError: (model: string) => string | undefined;
+  /** True when the model has loaded without the skin that it was asked for. */
+  skinMissing?: (model: string) => boolean;
   /** Bounds of a loaded model, or undefined while it loads. */
   modelBounds: (model: string) => Bounds | undefined;
   warn: (code: string, entity: string, message: string) => void;
+  /** How a door with this model looks now. Without it every door is closed. */
+  door?: (entity: string, model: string, flags: number) => DoorLook;
+  /** The model of a lock with these flags. */
+  lock?: (model: string, flags: number) => string;
 }
 
 export interface VisualResult {
@@ -84,6 +93,8 @@ export interface VisualResult {
   rotations: boolean;
   /** Renderer-space pose of the body, when the row is placed. */
   matrix: THREE.Matrix4 | null;
+  /** Its parts move against each other. */
+  swings?: boolean;
 }
 
 function visualName(row: EntityState, prefabName: string | undefined): string {
@@ -95,7 +106,7 @@ function visualName(row: EntityState, prefabName: string | undefined): string {
  * surface, not its own recorded transform. A lock without a host pose has no
  * placement. */
 function bodyMatrix(row: EntityState, pose: Pose, ctx: VisualContext, hostPose: Pose | undefined): THREE.Matrix4 | null {
-  if (!row.components.lock) return pose.matrix;
+  if (!row.components.lock || pose.socketed) return pose.matrix;
   if (!hostPose) return null;
   const parentKey = row.components.parent?.entity;
   const hostRow = parentKey ? ctx.rows.get(parentKey) : undefined;
@@ -164,7 +175,7 @@ export function buildEntityVisual(key: string, pose: Pose | undefined, ctx: Visu
   const position = matrix ? _scratchV.setFromMatrixPosition(matrix).toArray() as Vec3 : null;
   const view: EntityVisual = {
     entity: row.entity, name: visualName(row, prefab?.name) + (ctx.note?.(key) ?? ''), category, prefabId, position,
-    clanId: components.affiliation?.clanId ?? null,
+    clanId: colorClan(components.affiliation),
     selected: row.entity === ctx.selected, proxy: false, rendered: false, rawModel, renderKey,
     referenceProxy: false, placement,
   };
@@ -187,32 +198,40 @@ export function buildEntityVisual(key: string, pose: Pose | undefined, ctx: Visu
   // part of its parent's model, so it draws nothing instead of a proxy box.
   if (!binding && hostKey && category !== 'unknown') return { view, wanted: null, rotations: false, matrix };
   let reason = exactBlocker(category, pose, binding);
-  if (prefab?.kind === 'door') {
-    ctx.warn('door-hinge', key, 'Door hinge/state geometry is unverified; the GLB is a static reference only.');
-  }
   if (category === 'building' && binding && !reason) {
     if (binding.match === 'template-match' || binding.fallback) {
       view.referenceProxy = view.proxy = true;
     } else reason = 'Building base asset is not verified for reference-proxy use.';
   }
   let rotations = false;
+  let swings = false;
   if (binding && !reason) {
     rotations = true;
-    wanted.set(`${renderKey}/body`, { model: binding.model, matrix, color });
+    const flags = components.flags?.entity ?? 0;
+    const door = prefab?.kind === 'door' ? ctx.door?.(key, binding.model, flags) : undefined;
+    let { model } = binding;
+    if (door?.model) ({ model } = door);
+    else if (components.lock && ctx.lock) model = ctx.lock(model, flags);
+    if (door && !door.model) {
+      swings = true;
+      for (const part of door.parts) wanted.set(`${renderKey}/${part.name}`, { model: part.model, matrix: part.matrix ? part.matrix.premultiply(matrix) : matrix, color });
+    } else wanted.set(`${renderKey}/body`, { model, matrix, color });
     if (binding.match === 'unique-name') ctx.warn('asset-match', key, 'Model name matched one file only; visual identity is unverified.');
     if (binding.fallback) ctx.warn('asset-fallback', key, `Recorded skin/grade has no verified model; drawing the ${binding.fallback} base model as a labelled reference.`);
+    if (ctx.skinMissing?.(binding.model)) ctx.warn('asset-fallback', key, `The game files do not have the recorded skin ${skin}; drawing the usual look.`);
     addSkirts(wanted, renderKey, binding, pose, prefab?.name, color);
-    if (!ctx.modelReady(binding.model)) reason = ctx.modelError(binding.model) ?? LOADING.message;
+    if (!swings && !ctx.modelReady(model)) reason = ctx.modelError(model) ?? LOADING.message;
   }
   if (view.referenceProxy && !reason) {
     ctx.warn(REFERENCE.code, key, REFERENCE.message);
   }
   if (reason) {
-    wanted.set(`${renderKey}/proxy`, { model: '$proxy', matrix: new THREE.Matrix4().makeTranslation(bodyPosition[0], bodyPosition[1] + PROXY_Y_OFFSET, bodyPosition[2]), color });
+    // A box that turns into its model a moment later only distracts.
+    if (reason !== LOADING.message) wanted.set(`${renderKey}/proxy`, { model: '$proxy', matrix: new THREE.Matrix4().makeTranslation(bodyPosition[0], bodyPosition[1] + PROXY_Y_OFFSET, bodyPosition[2]), color });
     view.proxy = true;
     view.referenceProxy = false;
     ctx.warn(reason === LOADING.message ? LOADING.code : 'proxy', key, reason);
   }
   view.rendered = true;
-  return { view, wanted, rotations, matrix };
+  return { view, wanted, rotations, matrix, ...(swings && { swings }) };
 }

@@ -3,7 +3,7 @@
 //! [`derive_activity`] reports deaths, disconnects, and leaves of players.
 
 use crate::contract::{
-    ActivityEvent, ActivityKind, ComponentMap, ComponentName, EntityKey, Event, I64Str,
+    ActivityEvent, ActivityKind, ComponentMap, ComponentName, EntityKey, Event, I64Str, PatchEvent,
     PlayerComponent, Req, SteamId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,6 +17,16 @@ const PLAYER_CONNECTED_FLAG: i32 = 256;
 ///
 /// Source not recorded.
 const COMBAT_STATE_DEAD: i32 = 1;
+
+/// What ends a recorded death, so that the next one gives a row again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeathRule {
+    /// Every combat state but the dead one. The log lists all deaths.
+    AllDeaths,
+    /// Only a combat state that has a value. Files of older versions follow
+    /// this rule and miss most deaths after the first one of a player.
+    ValueOnly,
+}
 
 /// Identity and clan for a row, preferring values that the event itself carries.
 ///
@@ -81,6 +91,22 @@ fn is_death_patch(pre: &ComponentMap, set: &ComponentMap) -> bool {
     next_dead && !is_dead(pre)
 }
 
+/// True when a patch shows that a dead player lives again.
+///
+/// The game omits a state of zero and sends the other combat fields with it,
+/// so a combat component without a state means alive, not "unchanged".
+fn is_revive_patch(rule: DeathRule, body: &PatchEvent) -> bool {
+    body.clear.contains(&ComponentName::Combat)
+        || body
+            .set
+            .combat
+            .as_ref()
+            .is_some_and(|combat| match combat.state.0 {
+                Some(state) => state != COMBAT_STATE_DEAD,
+                None => rule == DeathRule::AllDeaths,
+            })
+}
+
 /// True when a patch drops the connected flag from a connected live player.
 fn is_disconnect_patch(pre: &ComponentMap, set: &ComponentMap) -> bool {
     let flags = set.flags.as_ref().and_then(|value| value.player.0);
@@ -103,6 +129,19 @@ fn is_disconnect_patch(pre: &ComponentMap, set: &ComponentMap) -> bool {
 /// transition is reported again. Row sequences start at `*next_seq` and stay
 /// contiguous in row order; the caller owns the counter for the whole log.
 pub(crate) fn derive_activity(
+    entities: &FxHashMap<EntityKey, Arc<ComponentMap>>,
+    event: &Event,
+    died: &mut FxHashSet<EntityKey>,
+    disconnected: &mut FxHashSet<EntityKey>,
+    next_seq: &mut u64,
+) -> Vec<ActivityEvent> {
+    let rule = DeathRule::AllDeaths;
+    derive_activity_by(rule, entities, event, died, disconnected, next_seq)
+}
+
+/// [`derive_activity`] with a chosen [`DeathRule`], to check older files.
+pub(crate) fn derive_activity_by(
+    rule: DeathRule,
     entities: &FxHashMap<EntityKey, Arc<ComponentMap>>,
     event: &Event,
     died: &mut FxHashSet<EntityKey>,
@@ -132,14 +171,7 @@ pub(crate) fn derive_activity(
             {
                 disconnected.remove(&key);
             }
-            if body.clear.contains(&ComponentName::Combat)
-                || body
-                    .set
-                    .combat
-                    .as_ref()
-                    .and_then(|value| value.state.0)
-                    .is_some_and(|state| state != COMBAT_STATE_DEAD)
-            {
+            if is_revive_patch(rule, body) {
                 died.remove(&key);
             }
             let mut push = |kind: ActivityKind, rows: &mut Vec<ActivityEvent>| {
@@ -187,8 +219,7 @@ mod tests {
     use crate::contract::{CombatComponent, PlayerComponent, SteamId};
 
     use crate::contract::{
-        ActivityKind, ComponentMap, EntityKey, Event, F32, PatchEvent, RemoveEvent, RemoveReason,
-        Req,
+        ActivityKind, ComponentMap, EntityKey, Event, F32, RemoveEvent, RemoveReason, Req,
     };
     use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -197,6 +228,7 @@ mod tests {
             player: Some(Box::new(PlayerComponent {
                 steam_id: Req(Some(SteamId(5))),
                 name: Req(Some("A".to_owned())),
+                appearance: None,
             })),
             affiliation: Some(Box::new(crate::contract::AffiliationComponent {
                 clan_id: Req(Some(crate::contract::I64Str(-7))),
@@ -482,6 +514,56 @@ mod tests {
         ));
         assert_eq!(second.kind, ActivityKind::Died);
         assert_eq!(second.seq, 1);
+    }
+
+    /// Rows of combat patches on one player, each against the state that the
+    /// patches before it give.
+    fn rows_of(rule: DeathRule, patches: &[ComponentMap]) -> Vec<(u64, ActivityKind)> {
+        let key = EntityKey::new(1, 0).expect("key");
+        let mut player = player_pre(0);
+        let (mut died, mut disconnected) = (FxHashSet::default(), FxHashSet::default());
+        let mut next_seq = 0;
+        let mut rows = Vec::new();
+        for (seq, set) in (0..).zip(patches) {
+            rows.extend(derive_activity_by(
+                rule,
+                &world(player.clone()),
+                &patch_event(key, seq, seq, set.clone()),
+                &mut died,
+                &mut disconnected,
+                &mut next_seq,
+            ));
+            player.merge_from(set);
+        }
+        rows.iter().map(|row| (row.t_ms, row.kind)).collect()
+    }
+
+    /// Combat of a respawn: the state is zero, so the game omits it.
+    fn respawn_set() -> ComponentMap {
+        let mut set = combat_set(0, 60.0);
+        set.combat.as_mut().expect("combat").state = Req::null();
+        set
+    }
+
+    #[test]
+    fn a_death_after_a_respawn_without_a_state_gives_a_second_row() {
+        let dead = || combat_set(COMBAT_STATE_DEAD, 0.0);
+        let patches = [dead(), respawn_set(), dead()];
+        let died = ActivityKind::Died;
+        assert_eq!(
+            rows_of(DeathRule::AllDeaths, &patches),
+            [(0, died), (2, died)]
+        );
+        assert_eq!(rows_of(DeathRule::ValueOnly, &patches), [(0, died)]);
+    }
+
+    #[test]
+    fn a_new_health_of_a_dead_player_gives_no_second_row() {
+        let dead = |health| combat_set(COMBAT_STATE_DEAD, health);
+        assert_eq!(
+            rows_of(DeathRule::AllDeaths, &[dead(0.0), dead(5.0), dead(0.0)]),
+            [(0, ActivityKind::Died)]
+        );
     }
 
     #[test]

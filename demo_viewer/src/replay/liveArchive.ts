@@ -9,8 +9,10 @@ import type { ActivityEvent, CheckpointIndex, DecorPlacement, EntityState, Manif
 import type { CheckpointChange, EventReader, LiveDemoRef, ReplayInput, ReplaySource } from './source.ts';
 import { EntryCache } from './archiveCache.ts';
 import { requireValue } from './checks.ts';
+import { unpackGround } from './ground.ts';
+import { withGround } from './groundFromSurface.ts';
 import { CHECKPOINT_INTERVAL_MS } from './limits.ts';
-import { POSE_LOOKAHEAD_MS } from './pose.ts';
+import { POSE_READ_MS } from './sampleTime.ts';
 import { splitChunks, unpackRows } from './packedRows.ts';
 import { type PackSource, PackedFile, fileSource, isPackName } from './packedFile.ts';
 
@@ -81,6 +83,8 @@ export interface LiveListener {
   terrain(data: TerrainData | null): void;
   /** Coverage, recorder, or the player catalog changed. */
   details(manifest: Manifest, players: PlayerCatalog): void;
+  /** The next player events. `complete` tells that no more follow. */
+  activity(rows: ActivityEvent[], complete: boolean): void;
 }
 
 export class LiveArchive implements ReplaySource {
@@ -146,6 +150,8 @@ export class LiveArchive implements ReplaySource {
       manifest.aux = { players: NO_ENTRY, chat: [], stats: [], activity: [] };
       // The page reads null as "map not found", which is not known yet.
       manifest.terrain = { metadata: NO_ENTRY, heights: NO_ENTRY, surface: NO_ENTRY };
+      // A demo that decodes now comes from this program version, which finds all.
+      manifest.allDeaths = file?.allDeaths ?? true;
       const archive = new LiveArchive(manifest, session, fetch, controller, file);
       void archive.follow(lines);
       await archive.until(() => archive.catalogReady);
@@ -216,6 +222,7 @@ export class LiveArchive implements ReplaySource {
       }
       case 'activity':
         this.addInline(aux.activity, 'activity', update.rows);
+        this.listener?.activity(update.rows, false);
         this.markComplete();
         return;
       case 'checkpoint': {
@@ -242,6 +249,7 @@ export class LiveArchive implements ReplaySource {
         this.markComplete();
         this.ended = true;
         this.sendDetails();
+        this.listener?.activity([], true);
         return;
       case 'error':
         this.stop(new Error(update.message));
@@ -262,6 +270,7 @@ export class LiveArchive implements ReplaySource {
     this.ended = this.catalogReady = true;
     this.manifest.coverage.warnings.push(`The demo is incomplete: ${error.message}`);
     this.sendDetails();
+    this.listener?.activity([], true);
   }
 
   private addInline(list: TimelineEntryIndex[], kind: string, rows: readonly { tMs: number; seq: number }[]): void {
@@ -306,7 +315,7 @@ export class LiveArchive implements ReplaySource {
 
   /** True when the state at `tMs`, with its look-ahead, needs no further data. */
   private covers(tMs: number): boolean {
-    return this.ended || (this.complete > tMs + POSE_LOOKAHEAD_MS && this.manifest.checkpoints.length > Math.floor(tMs / CHECKPOINT_INTERVAL_MS));
+    return this.ended || (this.complete > tMs + POSE_READ_MS && this.manifest.checkpoints.length > Math.floor(tMs / CHECKPOINT_INTERVAL_MS));
   }
 
   waitFor(tMs: number, signal?: AbortSignal): Promise<void> | undefined {
@@ -317,9 +326,13 @@ export class LiveArchive implements ReplaySource {
 
   get timingStats(): { coldDecodes: number; decodeMs: number } { return this.cache.timing; }
 
-  private async body(path: string, signal: AbortSignal | undefined): Promise<Uint8Array<ArrayBuffer>> {
+  private async body(path: string, signal: AbortSignal | undefined): Promise<Uint8Array<ArrayBuffer>>;
+  /** With `optional`, a part that the session does not have is null. */
+  private async body(path: string, signal: AbortSignal | undefined, optional: true): Promise<Uint8Array<ArrayBuffer> | null>;
+  private async body(path: string, signal: AbortSignal | undefined, optional = false): Promise<Uint8Array<ArrayBuffer> | null> {
     const abort = signal ? AbortSignal.any([signal, this.controller.signal]) : this.controller.signal;
     const response = await this.fetch(`/api/live/${this.session}/${path}`, { signal: abort });
+    if (optional && response.status === 404) return null;
     if (!response.ok) throw await failure(response);
     return new Uint8Array(await response.arrayBuffer());
   }
@@ -378,6 +391,7 @@ export class LiveArchive implements ReplaySource {
     this.listener = listener;
     void this.sendTerrain();
     if (this.ended) this.sendDetails();
+    listener.activity(this.manifest.aux.activity.flatMap(entry => this.inline.get(entry.path) as ActivityEvent[]), this.ended);
   }
 
   private sendDetails(): void {
@@ -390,7 +404,7 @@ export class LiveArchive implements ReplaySource {
     if (!listener || this.terrainState === 'pending' || this.terrainSent) return;
     let data: TerrainData | null = null;
     try {
-      data = await this.terrain();
+      data = await withGround(await this.terrain());
     } catch (error) {
       if (this.controller.signal.aborted) return;
       this.manifest.terrain = null;
@@ -412,11 +426,13 @@ export class LiveArchive implements ReplaySource {
     if (this.terrainState !== 'present') return null;
     this.terrainSent = true;
     const { file } = this;
-    const [metadata, heights, surface] = await Promise.all((['metadata', 'heights', 'surface'] as const).map((part, i) => file ? file.terrain(i as 0 | 1 | 2) : this.body(`terrain/${part}`, signal)));
+    const packedGround = file ? file.ground() : this.body('terrain/ground', signal, true);
+    const [ground, metadata, heights, surface] = await Promise.all([packedGround, ...(['metadata', 'heights', 'surface'] as const).map((part, i) => file ? file.terrain(i as 0 | 1 | 2) : this.body(`terrain/${part}`, signal))]);
+    requireValue(metadata && heights && surface, 'The launcher sent no terrain');
     const facts = JSON.parse(new TextDecoder().decode(metadata)) as TerrainMetadata;
     requireValue(heights.byteLength === facts.width * facts.height * 4, 'Terrain height byte count mismatch');
     // The heights are little-endian, as is every platform that runs the viewer.
-    return { metadata: facts, heights: new Float32Array(heights.buffer), surface };
+    return { metadata: facts, heights: new Float32Array(heights.buffer), surface, ground: ground && unpackGround(ground) };
   }
 
   close(): Promise<void> {

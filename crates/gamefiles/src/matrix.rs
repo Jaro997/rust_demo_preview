@@ -39,6 +39,28 @@ pub(crate) fn compose(position: [f64; 3], rotation: [f64; 4], scale: [f64; 3]) -
     ]
 }
 
+/// The transform back. One without volume gives the identity.
+pub(crate) fn inverse(m: &Matrix) -> Matrix {
+    let volume = determinant(m);
+    if volume.abs() < 1e-30 {
+        return IDENTITY;
+    }
+    // The cofactors of a mirrored transform come with the sign turned around.
+    let sign = volume.signum() / volume;
+    let columns = normal_matrix(m);
+    let mut out = IDENTITY;
+    for (row, column) in columns.iter().enumerate() {
+        for (k, value) in column.iter().enumerate() {
+            out[k * 4 + row] = value * sign;
+        }
+    }
+    let moved = point(&out, [m[12], m[13], m[14]]);
+    for (slot, value) in out[12..15].iter_mut().zip(moved) {
+        *slot = -value;
+    }
+    out
+}
+
 /// Move a point.
 pub(crate) fn point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|k| m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k])
@@ -90,6 +112,16 @@ mod tests {
         assert!(close(point(&m, [0.0, 0.0, 1.0]), [3.0, 2.0, 3.0]));
         let same = multiply(&m, &IDENTITY);
         assert!(same.iter().zip(m).all(|(a, b)| (a - b).abs() < 1e-12));
+    }
+
+    #[test]
+    fn the_inverse_undoes_a_transform() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for scale in [[2.0, 1.0, 0.5], [-1.0, 3.0, 1.0]] {
+            let m = compose([1.0, 2.0, 3.0], [half, 0.0, 0.0, half], scale);
+            let same = multiply(&inverse(&m), &m);
+            assert!(same.iter().zip(IDENTITY).all(|(a, b)| (a - b).abs() < 1e-9));
+        }
     }
 
     #[test]

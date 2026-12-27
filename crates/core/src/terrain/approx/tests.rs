@@ -82,6 +82,8 @@ fn the_result_is_marked_as_approximate_and_has_no_decor() {
     assert_eq!(prepared.terrain.warnings.len(), 1);
     assert!(prepared.terrain.warnings[0].starts_with(APPROXIMATE_TERRAIN_MARK));
     assert!(prepared.decor.is_empty());
+    let ground = prepared.terrain.ground.as_ref().expect("a ground part");
+    assert_eq!(crate::terrain::check_ground(ground), Ok(()));
 }
 
 #[test]

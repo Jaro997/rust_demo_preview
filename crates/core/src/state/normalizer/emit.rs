@@ -1,16 +1,16 @@
 //! Event emission for non-entity observations.
 //!
-//! Chat, stat, effect, convar, flags, sync, group, token, and voice. The
-//! cursor and sequence helpers are shared with the entity code.
+//! Chat, stat, effect, convar, flags, sync, signal, group, token, and voice.
+//! The cursor and sequence helpers are shared with the entity code.
 
 use super::{Normalizer, ObservationContext, Sink};
 use crate::contract::{
-    ContractError, ConvarEvent, Event, EventSource, FlagsEvent, GroupEvent, Req, SyncEvent,
-    TokenEvent, U64Str, validate_event_fields,
+    ContractError, ConvarEvent, EntityKey, Event, EventSource, FlagsEvent, GroupEvent, Req,
+    SignalEvent, SyncEvent, TokenEvent, U64Str, validate_event_fields,
 };
 use crate::decode::{
-    ChatPayload, ConvarPayload, FlagsPayload, FxPayload, GroupPayload, StatPayload, SyncPayload,
-    TokenPayload, VoicePayload,
+    ChatPayload, ConvarPayload, FlagsPayload, FxPayload, GroupPayload, SignalPayload, StatPayload,
+    SyncPayload, TokenPayload, VoicePayload,
 };
 
 impl Normalizer {
@@ -149,6 +149,43 @@ impl Normalizer {
             secondary_id: Req(payload.secondary_id.map(U64Str)),
         });
         self.emit_one(event, sink)
+    }
+
+    /// Emit a signal of a live entity. A signal without its entity shows
+    /// nothing, so it is only counted.
+    pub(super) fn emit_signal(
+        &mut self,
+        ctx: &ObservationContext,
+        network: u64,
+        payload: SignalPayload,
+        sink: &mut impl Sink,
+    ) -> Result<(), ContractError> {
+        let Some(entity) = self.world.networks().get(&network).copied() else {
+            self.lost_signals = self.lost_signals.saturating_add(1);
+            return Ok(());
+        };
+        let event = Event::Signal(SignalEvent {
+            t_ms: ctx.t_ms,
+            seq: self.next_seq(),
+            source: Some(self.next_source(&ctx.source)),
+            entity,
+            signal: payload.signal,
+            text: Req(payload.text),
+            player: Req(self.signal_player(entity)),
+        });
+        self.emit_one(event, sink)
+    }
+
+    /// The player that plays a signal of `entity`: the entity itself, or the
+    /// player that holds it. A held entity is a child of its player.
+    fn signal_player(&self, entity: EntityKey) -> Option<EntityKey> {
+        let entities = self.world.entities();
+        let is_player = |key: &EntityKey| entities.get(key).is_some_and(|map| map.player.is_some());
+        if is_player(&entity) {
+            return Some(entity);
+        }
+        let parent = entities.get(&entity)?.parent.as_ref()?.entity.0?;
+        is_player(&parent).then_some(parent)
     }
 
     pub(super) fn emit_group(

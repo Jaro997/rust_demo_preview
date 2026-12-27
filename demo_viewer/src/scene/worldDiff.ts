@@ -1,12 +1,19 @@
-import type { AdvanceDelta, EntityState, PoseEndpoint, Snapshot } from '../replay/types.ts';
-import { sameValue } from '../utils.ts';
-import { resolvePoseOf } from './poses.ts';
+import * as THREE from 'three';
+import { endpointRun } from '../replay/pose.ts';
+import type { AdvanceDelta, EntityState, PoseEndpoint, Snapshot, Vec3 } from '../replay/types.ts';
+import { isKnownVec3, sameValue } from '../utils.ts';
+import { resolvePoseOf, seatOf } from './poses.ts';
 import type { Pose, PoseResolver } from './poses.ts';
 
-export const EMPTY: Snapshot = { tMs: 0, afterSeq: -1, entities: [], endpoints: [], chat: [], activity: [] };
+export const EMPTY: Snapshot = { tMs: 0, afterSeq: -1, entities: [], endpoints: [], chat: [], activity: [], signals: [] };
 
 /** Largest share of changed rows that a snapshot applies as a delta. */
 const MAX_DELTA_SHARE = 0.5;
+
+const _run = new THREE.Vector3();
+
+/** Poses by entity. */
+export type Poses = Pick<ReadonlyMap<string, Pose>, 'get' | 'has'>;
 
 /** Rows the diff changed, plus the connection topology the caller must relay. */
 export interface WorldDelta {
@@ -21,41 +28,71 @@ export interface WorldDelta {
  * row state only; the caller renders every row the diff reports as invalid. */
 export class WorldDiff {
   private snapshotValue: Omit<Snapshot, 'entities'> = EMPTY;
-  private rowMap = new Map<string, EntityState>();
   /** Movements that are not drawn to their end yet, the oldest first. */
   private readonly moves = new Map<string, PoseEndpoint[]>();
+  /** Tells the places, in the axes of the game, that have to move in every picture. */
+  nearby?: (place: Vec3) => boolean;
   /** The movement that each entity shows at `poseMs`. */
   private readonly endpointMap = new Map<string, PoseEndpoint>();
-  /** Time of the drawn poses. Playback keeps it a little behind the rows, so
-   * that the end of every drawn movement is known. */
-  private poseMs = 0;
   private smooth = true;
-  private readonly poseCache = new Map<string, Pose>();
+  /** Undefined for a pose that has to be worked out again. A map of this size does not
+   * reuse the place of a deleted entry, so each deletion makes the search for the same
+   * key a little longer, until the map grows. */
+  private readonly poseCache = new Map<string, Pose | undefined>();
   private readonly failedCache = new Set<string>();
   private readonly transientVisiting = new Set<string>();
+  /** Rows that the next change looks at again although nothing is new about them. */
+  private readonly stirred = new Set<string>();
   private readonly childrenIndex = new Map<string, Set<string>>();
-  private readonly warn: (code: string, entity: string, message: string) => void;
+  /** Players by what they sit on. A vehicle carries them without being their parent. */
+  private readonly riders = new Map<string, Set<string>>();
+  private readonly resolver: PoseResolver<Pose>;
   private readonly isExcluded: (row: EntityState) => boolean;
 
   constructor(
     warn: (code: string, entity: string, message: string) => void,
     isExcluded: (row: EntityState) => boolean,
+    socketOf?: PoseResolver<Pose>['socketOf'],
+    seat?: PoseResolver<Pose>['seatOf'],
   ) {
-    this.warn = warn;
+    this.resolver = { rows: new Map(), endpoints: this.endpointMap, tMs: 0, result: this.poseCache, failed: this.failedCache, visiting: this.transientVisiting, warn, ...(socketOf && { socketOf }), ...(seat && { seatOf: seat }) };
     this.isExcluded = isExcluded;
   }
+
+  private get rowMap(): Map<string, EntityState> { return this.resolver.rows; }
+  private set rowMap(rows: Map<string, EntityState>) { this.resolver.rows = rows; }
+
+  /** Time of the drawn poses. Playback keeps it a little behind the rows, so
+   * that the end of every drawn movement is known. */
+  get poseMs(): number { return this.resolver.tMs; }
+  private set poseMs(tMs: number) { this.resolver.tMs = tMs; }
 
   get rows(): Map<string, EntityState> { return this.rowMap; }
 
   get snapshot(): Omit<Snapshot, 'entities'> { return this.snapshotValue; }
 
-  get poses(): ReadonlyMap<string, Pose> { return this.poseCache; }
+  /** The poses of all rows. */
+  readonly poses: Poses = { get: key => this.pose(key), has: key => this.pose(key) !== undefined };
 
   row(key: string): EntityState | undefined { return this.rowMap.get(key); }
 
   has(key: string): boolean { return this.rowMap.has(key); }
 
-  pose(key: string): Pose | undefined { return this.poseCache.get(key); }
+  pose(key: string): Pose | undefined { return resolvePoseOf(key, 0, this.resolver); }
+
+  /** How a player goes over what it stands on, in renderer space and metres per second,
+   * or null when only the drawn places tell it. */
+  run(key: string): Vec3 | null {
+    const move = this.endpointMap.get(key), run = move && endpointRun(move, this.poseMs);
+    if (!run) return null;
+    const parent = this.pose(key)?.composed && this.rowMap.get(key)?.components.parent?.entity;
+    const host = parent ? this.pose(parent) : undefined;
+    const [x, y, z] = host ? _run.fromArray(run).transformDirection(host.matrix).multiplyScalar(Math.hypot(...run)).toArray() : run;
+    return [-x, y, z];
+  }
+
+  /** Look at a row, and at whatever hangs on it, again with the next change. */
+  stir(key: string): void { this.stirred.add(key); }
 
   /** Entities whose parent is `key`. */
   children(key: string): Iterable<string> { return this.childrenIndex.get(key) ?? []; }
@@ -74,7 +111,7 @@ export class WorldDiff {
     }
     const removed: string[] = [];
     for (const key of this.rowMap.keys()) if (!keys.has(key)) removed.push(key);
-    return { tMs: snapshot.tMs, afterSeq: snapshot.afterSeq, changed, removed, chat: snapshot.chat, endpoints: snapshot.endpoints, activity: snapshot.activity };
+    return { tMs: snapshot.tMs, afterSeq: snapshot.afterSeq, changed, removed, chat: snapshot.chat, endpoints: snapshot.endpoints, activity: snapshot.activity, signals: snapshot.signals };
   }
 
   /** Put the rows in the order of `rows`, which lists the same keys. Returns true
@@ -92,6 +129,7 @@ export class WorldDiff {
   /** Replace every cache and resolve all poses. Returns the new rows in order. */
   reset(snapshot: Snapshot): readonly EntityState[] {
     this.snapshotValue = snapshot;
+    this.stirred.clear();
     const rows = this.rowMap = new Map<string, EntityState>();
     for (const row of snapshot.entities) rows.set(row.entity, row);
     this.poseMs = snapshot.tMs;
@@ -103,36 +141,40 @@ export class WorldDiff {
     this.failedCache.clear();
     this.transientVisiting.clear();
     this.childrenIndex.clear();
+    this.riders.clear();
     for (const row of snapshot.entities) {
       const parent = row.components.parent?.entity;
       if (parent) this.linkChild(parent, row.entity);
+      this.linkChild(seatOf(row), row.entity, this.riders);
     }
-    const resolver = this.resolver();
-    for (const row of snapshot.entities) resolvePoseOf(row.entity, 0, resolver);
+    for (const row of snapshot.entities) this.pose(row.entity);
     return snapshot.entities;
   }
 
   /** Apply one delta, rebuild the affected pose caches, and report the rows to
    * recompute. `prepare` runs after the rows change but before pose resolution,
    * so the caller can drop the caches and visuals that the old poses fed.
-   * `poseMs` is the time of the drawn poses, not later than the delta. */
-  apply(delta: AdvanceDelta, prepare?: (state: WorldDelta) => void, poseMs = delta.tMs): WorldDelta {
-    const invalid = new Set<string>();
+   * `poseMs` is the time of the drawn poses, not later than the delta. With `rest`,
+   * things that are far away stay where they are until their next movement. */
+  apply(delta: AdvanceDelta, prepare?: (state: WorldDelta) => void, poseMs = delta.tMs, rest = false): WorldDelta {
+    const invalid = new Set(this.stirred);
+    this.stirred.clear();
     const removed = this.removeRows(delta.removed, invalid);
     const { ioChanged, topology, promoted } = this.changeRows(delta.changed, invalid);
-    this.snapshotValue = { tMs: delta.tMs, afterSeq: delta.afterSeq, chat: delta.chat, endpoints: delta.endpoints, activity: delta.activity };
+    this.snapshotValue = { tMs: delta.tMs, afterSeq: delta.afterSeq, chat: delta.chat, endpoints: delta.endpoints, activity: delta.activity, signals: delta.signals };
     this.poseMs = poseMs;
     this.addMoves(delta.endpoints);
-    this.chooseMoves(invalid);
+    this.chooseMoves(invalid, rest);
     const recompute = this.dependantsOf(invalid);
     const state: WorldDelta = { removed, ioChanged, topology, promoted, recompute };
     this.evict(recompute);
     prepare?.(state);
     this.transientVisiting.clear();
-    const resolver = this.resolver();
+    // Whatever players carry moves with them and is seldom asked for, so the pose of a
+    // row without a visual waits until then.
     for (const key of recompute) {
-      if (!this.rowMap.has(key)) continue;
-      resolvePoseOf(key, 0, resolver);
+      const row = this.rowMap.get(key);
+      if (row && !this.isExcluded(row)) this.pose(key);
     }
     return state;
   }
@@ -146,6 +188,7 @@ export class WorldDiff {
     this.failedCache.clear();
     this.transientVisiting.clear();
     this.childrenIndex.clear();
+    this.riders.clear();
   }
 
   /** Drop removed rows and every cache entry they own. */
@@ -153,8 +196,12 @@ export class WorldDiff {
     const removed: string[] = [];
     for (const key of keys) {
       const row = this.rowMap.get(key);
-      if (row) this.unlinkParent(key, row.components.parent?.entity ?? null);
+      if (row) {
+        this.unlinkParent(key, row.components.parent?.entity ?? null);
+        this.unlinkParent(key, seatOf(row), this.riders);
+      }
       for (const child of this.childrenIndex.get(key) ?? []) invalid.add(child);
+      for (const rider of this.riders.get(key) ?? []) invalid.add(rider);
       // Keep a non-empty child set: a later row with the same key is the parent
       // again, and its children must move with it.
       if (this.childrenIndex.get(key)?.size === 0) this.childrenIndex.delete(key);
@@ -184,6 +231,8 @@ export class WorldDiff {
       }
       this.rowMap.set(row.entity, row);
       this.linkChild(row.components.parent?.entity ?? null, row.entity);
+      if (old) this.unlinkParent(row.entity, seatOf(old), this.riders);
+      this.linkChild(seatOf(row), row.entity, this.riders);
       if (!sameValue(old?.components.io, row.components.io)) { ioChanged.push(row); topology = true; }
       if (old && !this.isExcluded(row) && this.isExcluded(old)) promoted = true;
       invalid.add(row.entity);
@@ -221,11 +270,12 @@ export class WorldDiff {
 
   /** Select the movement at `poseMs` for every entity. Moving entities, and those
    * that just arrived, are invalid. */
-  private chooseMoves(invalid: Set<string>): void {
+  private chooseMoves(invalid: Set<string>, rest = false): void {
     for (const [key, list] of this.moves) {
       let passed = 0;
       while (passed < list.length && list[passed].toMs < this.poseMs) passed++;
       if (passed) list.splice(0, passed);
+      else if (rest && this.mayRest(key, list[0])) continue;
       invalid.add(key);
       const endpoint = list.at(0);
       if (endpoint) this.endpointMap.set(key, endpoint);
@@ -236,7 +286,16 @@ export class WorldDiff {
     }
   }
 
-  /** The invalid keys plus every entity that reads them through parent links. */
+  /** Whether a movement that goes on is too far away to show in each picture. */
+  private mayRest(key: string, move: PoseEndpoint): boolean {
+    const place = move.to.position;
+    // Other places are in the space of a parent.
+    if (!this.nearby || !isKnownVec3(place) || this.rowMap.get(key)?.components.parent?.entity) return false;
+    return !this.nearby(place);
+  }
+
+  /** The invalid keys plus every entity that reads them through parent links or sits on
+   * them. */
   private dependantsOf(invalid: ReadonlySet<string>): Set<string> {
     const recompute = new Set<string>();
     const queue = [...invalid];
@@ -245,6 +304,7 @@ export class WorldDiff {
       if (key === undefined || recompute.has(key)) continue;
       recompute.add(key);
       for (const child of this.childrenIndex.get(key) ?? []) if (!recompute.has(child)) queue.push(child);
+      for (const rider of this.riders.get(key) ?? []) if (!recompute.has(rider)) queue.push(rider);
     }
     return recompute;
   }
@@ -253,36 +313,24 @@ export class WorldDiff {
   private evict(recompute: ReadonlySet<string>): void {
     for (const key of recompute) {
       if (!this.rowMap.has(key)) continue;
-      this.poseCache.delete(key);
+      if (this.poseCache.has(key)) this.poseCache.set(key, undefined);
       this.failedCache.delete(key);
     }
   }
 
-  private resolver(): PoseResolver<Pose> {
-    return {
-      rows: this.rowMap,
-      endpoints: this.endpointMap,
-      tMs: this.poseMs,
-      result: this.poseCache,
-      failed: this.failedCache,
-      visiting: this.transientVisiting,
-      warn: this.warn,
-    };
-  }
-
-  private linkChild(parentKey: string | null, childKey: string): void {
+  private linkChild(parentKey: string | null, childKey: string, index = this.childrenIndex): void {
     if (!parentKey) return;
-    let siblings = this.childrenIndex.get(parentKey);
-    if (!siblings) { siblings = new Set(); this.childrenIndex.set(parentKey, siblings); }
+    let siblings = index.get(parentKey);
+    if (!siblings) { siblings = new Set(); index.set(parentKey, siblings); }
     siblings.add(childKey);
   }
 
-  private unlinkParent(childKey: string, parentKey: string | null): void {
+  private unlinkParent(childKey: string, parentKey: string | null, index = this.childrenIndex): void {
     if (!parentKey) return;
-    const siblings = this.childrenIndex.get(parentKey);
+    const siblings = index.get(parentKey);
     if (!siblings) return;
     siblings.delete(childKey);
     // Drop the empty set so long replays do not accumulate dead keys.
-    if (siblings.size === 0) this.childrenIndex.delete(parentKey);
+    if (siblings.size === 0) index.delete(parentKey);
   }
 }

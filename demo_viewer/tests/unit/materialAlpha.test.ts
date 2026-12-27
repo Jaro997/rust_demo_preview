@@ -47,7 +47,7 @@ test('a mask stays in the opaque pass and a blend does not write depth', () => {
   const shader = { uniforms: {} as Record<string, THREE.IUniform>, vertexShader: '', fragmentShader: THREE.ShaderLib.standard.fragmentShader };
   mask.onBeforeCompile(shader as THREE.WebGLProgramParametersWithUniforms, undefined as never);
   assert.ok(shader.fragmentShader.includes('maskEdge'), 'the shader still has the chunk that the mask replaces');
-  assert.equal(shader.uniforms.alphaCoverage.value, 1);
+  assert.deepEqual((shader.uniforms.alphaCoverage.value as THREE.Vector4).toArray(), [1, 1, 1, 1]);
 
   const decal = named('decal');
   applyAlphaRule(decal, { mode: 'blend', opacity: 0.5, decal: true });

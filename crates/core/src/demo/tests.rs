@@ -82,6 +82,12 @@ fn header_reads_ids_strings_and_skips_vectors() {
     let header = reader.header().clone();
     assert_eq!(header.local_client_id, Some(uid));
     assert_eq!(header.recorded_time, Some(-1));
+    assert_eq!(header.recorded_unix(), None, "no sensible date");
+    let recorded = crate::demo::Header {
+        recorded_time: Some(-8_584_086_459_085_043_858),
+        ..header.clone()
+    };
+    assert_eq!(recorded.recorded_unix(), Some(1_792_960_976));
     assert_eq!(header.level.as_deref(), Some("猫"));
     assert_eq!(header.checksum.as_deref(), Some(""));
     let (_guard, reader) = open_bytes(&demo_bytes(None, b""));

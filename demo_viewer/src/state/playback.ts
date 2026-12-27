@@ -6,7 +6,23 @@ export type PendingKind = 'open' | 'seek' | 'advance' | null;
 
 export const DEFAULT_SPEED = 1;
 
-export const SPEED_PRESETS = [0.25, 0.5, 1, 2, 4, 10, 50, 100];
+export const SPEED_PRESETS = [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 10, 50, 100];
+/** The keys go up to this speed. Faster ones are only in the menu. */
+export const FASTEST_KEY_SPEED = 4;
+
+/** The speed that a key brings. From a speed of the menu, down goes back to the fastest
+ * one of the keys. */
+export function nextSpeed(speed: number, direction: 1 | -1): number {
+  if (direction > 0) return speed >= FASTEST_KEY_SPEED ? speed : SPEED_PRESETS.find(value => value > speed) ?? speed;
+  return speed > FASTEST_KEY_SPEED ? FASTEST_KEY_SPEED : SPEED_PRESETS.filter(value => value < speed).at(-1) ?? speed;
+}
+
+/** Part of the demo that the slow replay shows, and its speed. */
+export const SLOW_REPLAY_MS = 5000, SLOW_REPLAY_SPEED = 0.25;
+
+/** The last seconds once more. `untilMs` is the moment of the key press; the speed and the
+ * pause of that moment come back there. */
+export interface SlowReplay { readonly fromMs: number; readonly untilMs: number; readonly speed: number; readonly playing: boolean }
 
 export class PlaybackState {
   phase: Phase = 'open';
@@ -17,10 +33,12 @@ export class PlaybackState {
   anchorReplay = 0;
   anchorReal = 0;
   requestReal = 0;
+  /** Time (ms) that the frames have waited for the pending request. */
+  waitedMs = 0;
   lastTarget = 0;
   speed = DEFAULT_SPEED;
+  slowReplay: SlowReplay | null = null;
   disposed = false;
-  following = false;
 
   private readonly now: () => number;
 
@@ -41,9 +59,9 @@ export class PlaybackState {
     return this.anchorReplay + (nowTime - this.anchorReal) * this.speed;
   }
 
-  /** Whole-millisecond advance target. */
+  /** Whole-millisecond advance target. The slow replay ends exactly at its moment. */
   clockTarget(nowTime: number): number {
-    return Math.min(this.duration, Math.floor(this.clockPosition(nowTime)));
+    return Math.min(this.slowReplay?.untilMs ?? this.duration, Math.floor(this.clockPosition(nowTime)));
   }
 
   /** Anchor the play clock at a snapshot cursor. */
@@ -55,6 +73,7 @@ export class PlaybackState {
   beginRequest(kind: Exclude<PendingKind, null>, tMs: number): void {
     this.pendingKind = kind;
     this.requestReal = this.now();
+    this.waitedMs = 0;
     this.lastTarget = tMs;
   }
 
@@ -77,7 +96,7 @@ export class PlaybackState {
     this.playing = false;
     this.pendingKind = null;
     this.pauseReason = '';
+    this.slowReplay = null;
     this.duration = 0;
-    this.following = false;
   }
 }

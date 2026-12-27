@@ -25,7 +25,7 @@ function moved(row: EntityState, position: Vec3, extras: Partial<EntityState['co
 }
 
 function advance(tMs: number, overrides: Partial<AdvanceDelta> = {}): AdvanceDelta {
-  return { tMs, afterSeq: 0, changed: [], removed: [], chat: [], activity: [], endpoints: [], ...overrides };
+  return { tMs, afterSeq: 0, changed: [], removed: [], chat: [], activity: [], signals: [], endpoints: [], ...overrides };
 }
 
 test('IO slots with null origin and points keep derived geometry', async () => {
@@ -249,23 +249,78 @@ test('a lock with no host does not supply a connection endpoint pose', async () 
   world.dispose();
 });
 
-test('a cleared player transform removes the view-direction line', async () => {
-  const scene = new THREE.Group();
-  const world = new WorldObjects(scene, catalog, new Assets());
+test('a player without a place, a sleeper, and a dead one look nowhere', async () => {
+  const world = new WorldObjects(new THREE.Group(), catalog, new Assets());
   const person = entity('1:0', player, [5, 0, 0]);
   person.components.player = { steamId: '7', name: 'Alice' };
-  person.components.modelState = { waterLevel: null, lookDir: [0, 0, 1], flags: null, poseType: null, velocity: null, ladderType: null };
+  person.components.transform!.rotation = [0, 90, 0];
   world.setSnapshot(snapshot([person]));
   await tick();
-  const viewLine = (): THREE.LineSegments | undefined => scene.children.find(child =>
-    child instanceof THREE.LineSegments && (child.material as THREE.LineBasicMaterial).color.getHex() === 0x7fd4ff) as THREE.LineSegments | undefined;
-  assert.equal(viewLine()?.visible, true, 'the placed player has a view line');
+  const eye = new THREE.Vector3(), way = new THREE.Vector3();
+  assert.equal(world.lookOf('1:0', eye, way), true);
+  assert.deepEqual([eye.toArray(), way.toArray()], [world.playerView('1:0')!.eye, world.playerView('1:0')!.direction]);
 
-  const cleared = structuredClone(person);
-  cleared.components.transform = { position: null, rotation: null, space: 'world', positionSource: null, rotationSource: null, segment: 0, discontinuity: false };
-  world.applyDelta(advance(100, { afterSeq: 1, changed: [cleared] }));
+  let seq = 0;
+  const looks = (change: (row: EntityState) => void): boolean => {
+    const changed = structuredClone(person);
+    change(changed);
+    world.applyDelta(advance(++seq * 100, { afterSeq: seq, changed: [changed] }));
+    return world.lookOf('1:0', eye, way);
+  };
+  assert.equal(looks(row => { row.components.flags = { entity: 0, player: 16 }; }), false, 'asleep');
+  assert.equal(looks(row => { row.components.combat = { ...row.components.combat, state: 1 } as typeof row.components.combat; }), false, 'dead');
+  assert.equal(looks(() => {}), true);
+  assert.equal(looks(row => { row.components.transform!.position = null; }), false, 'nowhere');
+  assert.equal(looks(() => {}), true);
+  world.setPlayersVisible(false);
+  assert.equal(world.lookOf('1:0', eye, way), false, 'hidden');
+  world.dispose();
+});
+
+const DOOR = 11, FENCE = 12, BOX = 13, OUTER = 14;
+const solids: AssetCatalog = {
+  ...catalog,
+  prefabs: {
+    ...catalog.prefabs,
+    [DOOR]: { name: 'door.hinged.metal', path: 'assets/prefabs/building/door.hinged/door.hinged.metal.prefab', category: 'deployable', kind: 'door' },
+    [FENCE]: { name: 'wall.frame.fence.gate', path: 'assets/prefabs/building/wall.frame.fence/wall.frame.fence.gate.prefab', category: 'deployable', kind: 'door' },
+    [BOX]: { name: 'box.wooden.large', path: 'assets/prefabs/deployable/large wood storage/box.wooden.large.prefab', category: 'deployable', kind: 'none' },
+    [OUTER]: { name: 'wall.external.high.stone', path: 'assets/prefabs/building/wall.external.high.stone/wall.external.high.stone.prefab', category: 'deployable', kind: 'none' },
+  },
+  bindings: { ...catalog.bindings, ...Object.fromEntries([DOOR, FENCE, BOX, OUTER].map(id => [`${id}:default`, { model: 'wood', match: 'prefab-path' as const }])) },
+};
+
+test('walls and closed doors stop a look, everything else lets it through', async () => {
+  const world = new WorldObjects(new THREE.Group(), solids, new Assets());
+  // Each stands by itself, 3 m deep along the look.
+  const row = (key: string, prefab: number, z: number, flags = 0): EntityState => {
+    const made = entity(key, prefab, [0, 0, z]);
+    made.components.flags = { entity: flags, player: null };
+    if (prefab !== wall) delete made.components.building;
+    return made;
+  };
+  world.setSnapshot(snapshot([row('1:0', wall, 40), row('2:0', BOX, 5), row('3:0', FENCE, 10)]));
   await tick();
-  assert.equal(viewLine()?.visible, false, 'the line is removed with the pose');
+  const first = (): number => {
+    const hit = { distance: 100, x: 0, y: 0, z: 0 };
+    world.solids.cast(new THREE.Vector3(0.1, 0.2, -5), new THREE.Vector3(0, 0, 1), hit);
+    return Math.round(hit.distance * 10) / 10;
+  };
+  assert.equal(first(), 43.5, 'the wall behind the box and the fence');
+  let seq = 0;
+  const go = async (changed: EntityState[], removed: string[] = []): Promise<number> => {
+    world.applyDelta(advance(++seq * 1000, { afterSeq: seq, changed, removed }));
+    await tick();
+    return first();
+  };
+  assert.equal(await go([row('4:0', DOOR, 20)]), 23.5, 'a closed door');
+  assert.equal(await go([row('4:0', DOOR, 20, 8)]), 43.5, 'an open door');
+  assert.equal(await go([row('4:0', DOOR, 20)]), 23.5, 'closed again');
+  assert.equal(await go([row('5:0', OUTER, 15)]), 18.5, 'an outer wall');
+  assert.equal(await go([], ['5:0']), 23.5);
+  world.setDoorsVisible(false);
+  assert.equal(first(), 43.5, 'what the picture does not show is not in the way');
+  assert.equal(await go([], ['1:0']), 100);
   world.dispose();
 });
 
@@ -363,7 +418,7 @@ test('deltas reproduce full snapshots', async () => {
     for (const key of delta.removed) rows.delete(key);
     inc.applyDelta(delta);
     await tick();
-    full.setSnapshot({ tMs: delta.tMs, afterSeq: delta.afterSeq, entities: [...rows.values()], endpoints: delta.endpoints, chat: [], activity: [] } satisfies Snapshot);
+    full.setSnapshot({ tMs: delta.tMs, afterSeq: delta.afterSeq, entities: [...rows.values()], endpoints: delta.endpoints, chat: [], activity: [], signals: [] } satisfies Snapshot);
     await tick();
     assertWorlds(inc, full);
   }
@@ -389,14 +444,14 @@ test('special deltas match full snapshots', async () => {
   hostMoved.components.transform = tform([20, 0, 0], [0, 90, 0]);
   moveInc.applyDelta(advance(100, { afterSeq: 1, changed: [hostMoved] }));
   await tick();
-  moveFull.setSnapshot({ tMs: 100, afterSeq: 1, entities: [hostMoved, child], endpoints: [], chat: [], activity: [] });
+  moveFull.setSnapshot({ tMs: 100, afterSeq: 1, entities: [hostMoved, child], endpoints: [], chat: [], activity: [], signals: [] });
   await tick();
   assertWorlds(moveInc, moveFull);
   assert.ok(moveInc.entities.find(row => row.entity === '2:0')!.position!.every((value, index) => Math.abs(value - [-20.48, 0.35, -0.45][index]) < 1e-6));
 
   moveInc.applyDelta(advance(200, { afterSeq: 2, removed: ['1:0'] }));
   await tick();
-  moveFull.setSnapshot({ tMs: 200, afterSeq: 2, entities: [child], endpoints: [], chat: [], activity: [] });
+  moveFull.setSnapshot({ tMs: 200, afterSeq: 2, entities: [child], endpoints: [], chat: [], activity: [], signals: [] });
   await tick();
   assertWorlds(moveInc, moveFull);
   const childView = moveInc.entities.find(row => row.entity === '2:0')!;
@@ -420,7 +475,7 @@ test('special deltas match full snapshots', async () => {
     connected.components.io = { inputs: [], outputs: [slot(0, '2:0', 1)] };
     ioInc.applyDelta(advance(10, { afterSeq: 1, changed: [connected] }));
     await tick();
-    ioFull.setSnapshot({ tMs: 10, afterSeq: 1, entities: [connected, b], endpoints: [], chat: [], activity: [] });
+    ioFull.setSnapshot({ tMs: 10, afterSeq: 1, entities: [connected, b], endpoints: [], chat: [], activity: [], signals: [] });
     await tick();
     assertWorlds(ioInc, ioFull);
     assert.equal(ioInc.diagnostics.connections.length, 1);
@@ -430,7 +485,7 @@ test('special deltas match full snapshots', async () => {
     const plain = structuredClone(a);
     ioInc.applyDelta(advance(20, { afterSeq: 2, changed: [plain] }));
     await tick();
-    ioFull.setSnapshot({ tMs: 20, afterSeq: 2, entities: [plain, b], endpoints: [], chat: [], activity: [] });
+    ioFull.setSnapshot({ tMs: 20, afterSeq: 2, entities: [plain, b], endpoints: [], chat: [], activity: [], signals: [] });
     await tick();
     assertWorlds(ioInc, ioFull);
     assert.equal(ioInc.diagnostics.connections.length, 0);
@@ -574,6 +629,10 @@ test('the visibility controller maps each toggle to its rows', () => {
   assert.equal(controller.belongs('buildings')(view('building')), true);
   assert.equal(controller.belongs('buildings')(view('deployable')), false);
   assert.equal(controller.belongs('prefabs')(view('unknown')), true);
+  assert.equal(controller.belongs('prefabs')(view('vehicle')), true);
+  assert.equal(controller.belongs('prefabs')(view('projectile')), false);
+  controller.set('prefabs', false);
+  assert.equal(controller.isHidden(null, 'vehicle'), true);
 });
 
 test('an empty parent index entry is dropped when the child leaves', async () => {
@@ -676,5 +735,38 @@ test('a model that arrives while its rows are hidden shows without a proxy later
   assert.ok(!world.warnings.some(warning => warning.code === 'asset-loading'));
   world.setBuildingsVisible(true);
   assert.equal(world.diagnostics.usage.instances, 2, 'two walls and no proxy box');
+  world.dispose();
+});
+
+test('entities that only move look the same as in a new world, also after a toggle', async () => {
+  const boat = moved(entity('1:0', player), [0, 0, 0], { player: { steamId: '1', name: 'Boat' }, affiliation: { clanId: '5' } } as Partial<EntityState['components']>);
+  const rider = moved(entity('2:0', player), [1, 1, 0], { player: { steamId: '2', name: 'Rider' }, parent: { networkId: '1', entity: '1:0', bone: 0 }, modelState: { flags: 0, lookDir: [0, 0, 1] } } as Partial<EntityState['components']>);
+  const sensor = moved(entity('3:0', npc), [0, 2, 0], { parent: { networkId: '1', entity: '1:0', bone: 0 }, io: { inputs: [], outputs: [slot(0, '1:0', 1)] } } as Partial<EntityState['components']>);
+  rider.components.transform!.space = sensor.components.transform!.space = 'parent-local';
+  const endpoint = { entity: '1:0', fromMs: 0, toMs: 1000, from: tform([0, 0, 0]), to: tform([10, 0, 4], [0, 90, 0]) };
+  const world = new WorldObjects(new THREE.Group(), catalog, new Assets());
+  world.setSnapshot(snapshot([boat, rider, sensor]));
+  world.applyDelta(advance(1000, { changed: [boat], endpoints: [endpoint] }), 0);
+  const toggles: Partial<Record<number, (one: WorldObjects) => void>> = {
+    300: one => { one.setClanColors(false); }, 400: one => { one.setSelection('2:0'); }, 500: one => { one.setPlayersVisible(false); },
+    600: one => { one.setPlayersVisible(true); }, 700: one => { one.setFigures(new Set(['1:0'])); },
+  };
+  const done: ((one: WorldObjects) => void)[] = [];
+  let last: Vec3 | null = null;
+  for (let ms = 100; ms <= 900; ms += 50) {
+    const toggle = toggles[ms];
+    if (toggle) { done.push(toggle); toggle(world); }
+    assert.ok(world.movePoses(ms));
+    const fresh = new WorldObjects(new THREE.Group(), catalog, new Assets());
+    for (const one of done) one(fresh);
+    fresh.setSnapshot({ ...snapshot([boat, rider, sensor]), tMs: ms, endpoints: [endpoint] });
+    await tick();
+    assert.doesNotThrow(() => assertWorlds(world, fresh), `at ${ms}`);
+    assert.deepEqual(world.playerView('2:0'), fresh.playerView('2:0'));
+    const { position } = world.getVisual('2:0')!;
+    assert.notDeepEqual(position, last, 'the rider moves with the boat');
+    last = position;
+    fresh.dispose();
+  }
   world.dispose();
 });

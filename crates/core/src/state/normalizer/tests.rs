@@ -339,3 +339,180 @@ fn pending_observations_reject_a_new_network_at_the_limit() {
         .buffer(1, &network_only(1))
         .expect("a known network is still accepted");
 }
+
+fn signal_observation(t_ms: u64, network: u64, signal: u32, text: Option<&str>) -> Observation {
+    observation(
+        t_ms,
+        ObservationBody::Signal {
+            network: std::num::NonZeroU64::new(network).expect("nonzero"),
+            payload: crate::decode::SignalPayload {
+                signal,
+                text: text.map(str::to_owned),
+            },
+        },
+    )
+}
+
+fn child_of(parent: u64) -> crate::decode::PartialComponents {
+    crate::decode::PartialComponents {
+        parent: Some(crate::decode::PartialParent {
+            network_id: crate::decode::Supplied::Value(crate::contract::U64Str(parent)),
+            bone: crate::decode::Supplied::Absent,
+        }),
+        ..network_only(7)
+    }
+}
+
+#[test]
+fn a_signal_names_the_player_that_holds_its_entity() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    // Player 1 holds 2; 3 is a child of 2, and 4 has no parent.
+    for (network, parts) in [
+        (1, player_parts(5, "Bob")),
+        (2, child_of(1)),
+        (3, child_of(2)),
+        (4, network_only(7)),
+    ] {
+        normalizer
+            .observe(entity_observation(0, network, parts), &mut sink)
+            .expect("spawn");
+    }
+    sink.take_events();
+    for (network, text, player) in [
+        (1, Some("wave"), Some(1)),
+        (2, None, Some(1)),
+        (3, None, None),
+        (4, None, None),
+    ] {
+        normalizer
+            .observe(signal_observation(10, network, 9, text), &mut sink)
+            .expect("signal");
+        let events = sink.take_events();
+        let [Event::Signal(body)] = &events[..] else {
+            panic!("expected one signal, got {events:?}");
+        };
+        assert_eq!((body.t_ms, body.signal), (10, 9));
+        assert_eq!(body.entity.network(), network);
+        assert_eq!(body.text.0.as_deref(), text);
+        assert_eq!(body.player.0.map(EntityKey::network), player);
+    }
+}
+
+#[test]
+fn a_signal_without_its_entity_is_counted_and_dropped() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    normalizer
+        .observe(entity_observation(0, 1, player_parts(5, "Bob")), &mut sink)
+        .expect("spawn");
+    normalizer
+        .observe(remove_observation(1, 1, 0), &mut sink)
+        .expect("remove");
+    sink.take_events();
+    for network in [1, 2] {
+        normalizer
+            .observe(signal_observation(2, network, 0, None), &mut sink)
+            .expect("dropped");
+    }
+    assert_eq!(sink.take_events(), []);
+    assert_eq!(
+        normalizer.warning_diagnostics(),
+        ["2 signal(s) dropped because their entity is not in the world."]
+    );
+}
+
+fn emote_observation(t_ms: u64, network: u64, change: EmoteChange) -> Observation {
+    let network = std::num::NonZeroU64::new(network).expect("nonzero");
+    observation(t_ms, ObservationBody::Emote { network, change })
+}
+
+/// A player packet during a looped emote, or without one.
+fn dancer(t_ms: u64, id: Option<u32>) -> Observation {
+    let mut parts = player_parts(5, "Bob");
+    parts.emote = id.map(|id| EmoteComponent {
+        id,
+        start_ms: t_ms,
+        rps: None,
+    });
+    entity_observation(t_ms, 1, parts)
+}
+
+#[test]
+fn an_emote_lasts_from_its_start_to_its_cancel() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    let rps = EmoteChange::Rps {
+        hand: 1,
+        outcome: 2,
+    };
+    let mut emotes = Vec::new();
+    for observed in [
+        // Nobody is there yet.
+        emote_observation(0, 1, EmoteChange::Start(7)),
+        dancer(1, None),
+        emote_observation(2, 1, EmoteChange::Cancel),
+        emote_observation(3, 1, rps),
+        emote_observation(10, 1, EmoteChange::Start(7)),
+        // The server repeats a looped emote, and leaves out the others.
+        dancer(11, Some(7)),
+        dancer(12, None),
+        emote_observation(13, 1, rps),
+        emote_observation(14, 1, EmoteChange::Cancel),
+        emote_observation(20, 1, EmoteChange::Start(7)),
+        emote_observation(30, 1, EmoteChange::Start(7)),
+        dancer(31, Some(8)),
+    ] {
+        normalizer.observe(observed, &mut sink).expect("valid");
+        emotes.extend(sink.take_events().iter().map(|event| match event {
+            Event::Spawn(body) => (body.t_ms, body.components.emote.clone()),
+            Event::Patch(body) => {
+                let clear = [ComponentName::Emote];
+                assert_eq!(body.clear == clear, body.set.emote.is_none());
+                (body.t_ms, body.set.emote.clone())
+            }
+            other => panic!("unexpected {other:?}"),
+        }));
+    }
+    let emote = |id, start_ms| EmoteComponent {
+        id,
+        start_ms,
+        rps: None,
+    };
+    let result = RpsResult {
+        t_ms: 13,
+        hand: 1,
+        outcome: 2,
+    };
+    let decided = EmoteComponent {
+        rps: Some(result),
+        ..emote(7, 10)
+    };
+    assert_eq!(
+        emotes,
+        [
+            (1, None),
+            (10, Some(emote(7, 10))),
+            (13, Some(decided)),
+            (14, None),
+            (20, Some(emote(7, 20))),
+            (30, Some(emote(7, 30))),
+            (31, Some(emote(8, 31))),
+        ]
+    );
+}
+
+#[test]
+fn a_player_can_appear_in_the_middle_of_a_looped_emote() {
+    let mut normalizer = Normalizer::new(&test_header(31_000, None));
+    let mut sink = CollectSink::default();
+    normalizer
+        .observe(dancer(40, Some(7)), &mut sink)
+        .expect("spawn");
+    let events = sink.take_events();
+    let [Event::Spawn(body)] = &events[..] else {
+        panic!("expected spawn, got {events:?}");
+    };
+    let emote = body.components.emote.as_ref().expect("emote");
+    assert_eq!((emote.id, emote.start_ms), (7, 40));
+}

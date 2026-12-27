@@ -14,10 +14,13 @@ use super::event::parse_stderr_event;
 use super::{JobEvent, JobHandle};
 
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 
 /// How many reader threads one process starts.
 const READER_COUNT: usize = 2;
+
+/// Threads of a child that works in the background.
+const QUIET_THREADS: &str = "2";
 
 /// One child process with events from both output streams.
 pub(crate) struct ProcessJob {
@@ -39,11 +42,13 @@ pub(crate) struct OutputFolder {
 }
 
 impl ProcessJob {
-    /// Spawn a child process in `cwd` that writes to `outputs`.
+    /// Spawn a child process in `cwd` that writes to `outputs`. A `quiet` one leaves
+    /// the computer to everything else.
     pub(crate) fn spawn(
         args: &[OsString],
         cwd: &Path,
         outputs: Vec<OutputFolder>,
+        quiet: bool,
     ) -> std::io::Result<Self> {
         let Some(program) = args.first() else {
             return Err(std::io::Error::other("empty command line"));
@@ -57,7 +62,15 @@ impl ProcessJob {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
+            let priority = if quiet {
+                BELOW_NORMAL_PRIORITY_CLASS
+            } else {
+                0
+            };
+            command.creation_flags(CREATE_NO_WINDOW | priority);
+        }
+        if quiet {
+            command.env("RAYON_NUM_THREADS", QUIET_THREADS);
         }
         let mut child = command.spawn()?;
         #[cfg(windows)]
@@ -233,7 +246,25 @@ pub(crate) fn spawn_job(
     cwd: &Path,
     outputs: Vec<OutputFolder>,
 ) -> Box<dyn JobHandle> {
-    match ProcessJob::spawn(args, cwd, outputs) {
+    start(args, cwd, outputs, false)
+}
+
+/// Spawn a process that works in the background, with low priority.
+pub(crate) fn spawn_quiet_job(
+    args: &[OsString],
+    cwd: &Path,
+    outputs: Vec<OutputFolder>,
+) -> Box<dyn JobHandle> {
+    start(args, cwd, outputs, true)
+}
+
+fn start(
+    args: &[OsString],
+    cwd: &Path,
+    outputs: Vec<OutputFolder>,
+    quiet: bool,
+) -> Box<dyn JobHandle> {
+    match ProcessJob::spawn(args, cwd, outputs, quiet) {
         Ok(job) => Box::new(job),
         Err(error) => {
             let program = args
@@ -335,8 +366,8 @@ mod tests {
             .into_iter()
             .map(OsString::from)
             .collect();
-        let mut job =
-            ProcessJob::spawn(&args, &std::env::temp_dir(), Vec::new()).expect("spawn cmd /c echo");
+        let mut job = ProcessJob::spawn(&args, &std::env::temp_dir(), Vec::new(), true)
+            .expect("spawn cmd /c echo");
         let mut lines = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !job.is_done() {
@@ -362,7 +393,8 @@ mod tests {
             path: dir.path().to_path_buf(),
             nested: true,
         }];
-        let mut job = ProcessJob::spawn(&args, &std::env::temp_dir(), outputs).expect("spawn cmd");
+        let mut job =
+            ProcessJob::spawn(&args, &std::env::temp_dir(), outputs, false).expect("spawn cmd");
         let pid = job.child.id();
         let leftovers = [
             dir.path().join(format!(".rdp-{pid}-a.tmp")),

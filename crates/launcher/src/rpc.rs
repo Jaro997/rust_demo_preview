@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::LauncherState;
+use crate::state::{LauncherState, WatchTarget};
 use crate::wire::FolderKind;
 
 /// One request from the frontend.
@@ -39,7 +39,19 @@ pub(crate) enum RpcAction {
         /// Folder where the dialog starts.
         start_dir: PathBuf,
     },
-    /// Stop every active job and close the window.
+    /// Ask the window host for a file, which the viewer then opens.
+    OpenFile {
+        /// Request id.
+        id: u64,
+    },
+    /// Show the viewer window, then reply to the request.
+    Watch {
+        /// Request id.
+        id: u64,
+        /// Demo and page address.
+        target: WatchTarget,
+    },
+    /// Stop every active job and close the launcher.
     Close,
 }
 
@@ -67,6 +79,18 @@ pub(crate) fn dispatch(state: &mut LauncherState, raw: &str) -> RpcAction {
     };
     match request.method.as_str() {
         "browse_folder" => browse_action(state, request.id, &request.args),
+        "watch_demo" => match string_arg(&request.args, "name") {
+            Some(name) => {
+                let start_ms = request.args.get("start_ms").and_then(Value::as_u64);
+                let target = state.watch_demo(&name, start_ms);
+                watch_action(request.id, target)
+            }
+            None => RpcAction::Reply {
+                id: request.id,
+                payload: invalid_arguments("watch_demo"),
+            },
+        },
+        "open_file" => RpcAction::OpenFile { id: request.id },
         "close_window" => {
             state.shutdown();
             RpcAction::Close
@@ -85,6 +109,11 @@ pub(crate) fn escape_js_json(json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Reply to a dialog that somebody closed without a choice.
+pub(crate) fn cancelled() -> Value {
+    json!({ "ok": false, "cancelled": true })
+}
+
 /// Error object for a failed request.
 pub(crate) fn failure(message: impl Into<String>) -> Value {
     let message = message.into();
@@ -95,17 +124,32 @@ pub(crate) fn failure(message: impl Into<String>) -> Value {
 fn route(state: &mut LauncherState, method: &str, args: &Value) -> Value {
     match method {
         "get_initial_state" => state.initial_state(),
-        "set_folders" => match (
-            string_arg(args, "rust_dir"),
-            string_arg(args, "demo_dir"),
-            string_arg(args, "output_dir"),
-            string_arg(args, "maps_dir"),
-        ) {
-            (Some(rust_dir), Some(demo_dir), Some(output_dir), Some(maps_dir)) => {
-                state.set_folders(&rust_dir, &demo_dir, &output_dir, &maps_dir)
-            }
-            _ => invalid_arguments(method),
+        "finish_setup" => state.finish_setup(),
+        "clear_folder" => match string_arg(args, "kind")
+            .as_deref()
+            .and_then(FolderKind::from_name)
+        {
+            Some(kind) => state.clear_folder(kind),
+            None => invalid_arguments(method),
         },
+        "set_viewer_in_browser" => match args.get("on").and_then(Value::as_bool) {
+            Some(on) => state.set_viewer_in_browser(on),
+            None => invalid_arguments(method),
+        },
+        "set_viewer_port" => match args.get("port").map(viewer_port) {
+            Some(Ok(port)) => state.set_viewer_port(port),
+            Some(Err(error)) => failure(error),
+            None => invalid_arguments(method),
+        },
+        "show_file" => match string_arg(args, "name") {
+            Some(name) => state.show_file(&name),
+            None => invalid_arguments(method),
+        },
+        "select_demo" => match string_arg(args, "name") {
+            Some(name) => state.select_demo(&name),
+            None => invalid_arguments(method),
+        },
+        "open_output" => state.open_output(),
         "set_keep_maps" => match args.get("keep").and_then(Value::as_bool) {
             Some(keep) => state.set_keep_maps(keep),
             None => invalid_arguments(method),
@@ -131,15 +175,6 @@ fn route(state: &mut LauncherState, method: &str, args: &Value) -> Value {
             None => invalid_arguments(method),
         },
         "fetch_assets" => state.fetch_assets(),
-        "toggle_viewer" => match port_arg(args) {
-            Some(port) => state.toggle_viewer(&port),
-            None => invalid_arguments(method),
-        },
-        "open_browser" => state.open_browser(),
-        "watch_demo" => match (string_arg(args, "demo_name"), port_arg(args)) {
-            (Some(name), Some(port)) => state.watch_demo(&name, &port),
-            _ => invalid_arguments(method),
-        },
         _ => failure(format!("Unknown method: {method}.")),
     }
 }
@@ -191,6 +226,39 @@ fn browse_action(state: &mut LauncherState, id: u64, args: &Value) -> RpcAction 
     }
 }
 
+/// Show the prepared viewer. The window host shows its window; a browser needs none.
+fn watch_action(id: u64, prepared: Result<WatchTarget, Value>) -> RpcAction {
+    match for_window(prepared) {
+        Ok(target) => RpcAction::Watch { id, target },
+        Err(payload) => RpcAction::Reply { id, payload },
+    }
+}
+
+/// Demo for the viewer window, or the reply when there is nothing to show there,
+/// because the browser opened it or because it failed.
+pub(crate) fn for_window(prepared: Result<WatchTarget, Value>) -> Result<WatchTarget, Value> {
+    let target = prepared?;
+    if !target.in_browser {
+        return Ok(target);
+    }
+    Err(match open::that(&target.url) {
+        Ok(()) => json!({ "ok": true, "note": target.note }),
+        Err(error) => failure(format!("Cannot open the browser: {error}.")),
+    })
+}
+
+/// Port that a person typed. Null means that the program finds one. Lower ports
+/// belong to the system.
+fn viewer_port(value: &Value) -> Result<Option<u16>, &'static str> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let port = value.as_u64().and_then(|port| u16::try_from(port).ok());
+    port.filter(|port| *port >= 1024)
+        .map(Some)
+        .ok_or("The port is a number from 1024 to 65535.")
+}
+
 /// Required string argument.
 fn string_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_owned)
@@ -215,15 +283,6 @@ fn demo_names(args: &Value) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Port text from a string or number argument.
-fn port_arg(args: &Value) -> Option<String> {
-    match args.get("port_str") {
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(value @ Value::Number(_)) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
 /// Error object for bad method arguments.
 fn invalid_arguments(method: &str) -> Value {
     failure(format!("Invalid arguments for {method}."))
@@ -231,6 +290,16 @@ fn invalid_arguments(method: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_port_is_a_number_that_a_program_may_use() {
+        use serde_json::json;
+        assert_eq!(super::viewer_port(&json!(null)), Ok(None));
+        assert_eq!(super::viewer_port(&json!(8080)), Ok(Some(8080)));
+        for wrong in [json!(80), json!(70_000), json!("8080"), json!(4173.5)] {
+            assert!(super::viewer_port(&wrong).is_err(), "{wrong}");
+        }
+    }
+
     use super::*;
 
     fn reply(action: RpcAction) -> (u64, Value) {
@@ -279,17 +348,14 @@ mod tests {
         let (_dir, mut state) = launcher_state();
         let cases = [
             (
-                r#"{"id":2,"method":"set_folders","args":{"demo_dir":"x"}}"#,
-                "set_folders",
+                r#"{"id":2,"method":"clear_folder","args":{"kind":"x"}}"#,
+                "clear_folder",
             ),
             (
                 r#"{"id":3,"method":"start_trim","args":{"demo_name":"a.dem"}}"#,
                 "start_trim",
             ),
-            (
-                r#"{"id":4,"method":"toggle_viewer","args":{}}"#,
-                "toggle_viewer",
-            ),
+            (r#"{"id":4,"method":"watch_demo","args":{}}"#, "watch_demo"),
             (
                 r#"{"id":5,"method":"start_export","args":{"demo_names":[1]}}"#,
                 "start_export",
@@ -383,8 +449,12 @@ mod tests {
         let methods = page_methods(include_str!("../web/app.js"));
         for method in [
             "get_initial_state",
+            "finish_setup",
             "browse_folder",
-            "set_folders",
+            "clear_folder",
+            "set_keep_maps",
+            "set_viewer_in_browser",
+            "set_viewer_port",
             "start_export",
             "restore_pack",
             "list_files",
@@ -394,9 +464,11 @@ mod tests {
             "poll_state",
             "get_task_log",
             "fetch_assets",
-            "toggle_viewer",
-            "open_browser",
             "watch_demo",
+            "open_file",
+            "show_file",
+            "select_demo",
+            "open_output",
             "close_window",
         ] {
             assert!(
@@ -405,7 +477,8 @@ mod tests {
             );
         }
         let (_dir, mut state) = launcher_state();
-        for method in &methods {
+        // This one opens a window of the Explorer.
+        for method in methods.iter().filter(|method| *method != "open_output") {
             let raw = format!(r#"{{"id":1,"method":"{method}"}}"#);
             match dispatch(&mut state, &raw) {
                 RpcAction::Reply { payload, .. } => assert!(
@@ -414,27 +487,39 @@ mod tests {
                         .is_some_and(|error| error.starts_with("Unknown method")),
                     "{method} is not routed"
                 ),
-                RpcAction::BrowseFolder { .. } | RpcAction::Close => {}
+                RpcAction::BrowseFolder { .. }
+                | RpcAction::OpenFile { .. }
+                | RpcAction::Watch { .. }
+                | RpcAction::Close => {}
             }
         }
 
         let script = include_str!("../web/app.js");
         for key in [
-            r#"call("set_folders", { rust_dir: rustDir, demo_dir:"#,
-            r#"call("start_export", { demo_names: demoNames, contents"#,
+            r#"call("start_export", { demo_names: "#,
             r#"call("restore_pack", { name"#,
-            r#"call("start_extract", { demo_names:"#,
-            r#"call("start_trim", { demo_name:"#,
-            r#"call("get_task_log", { demo_name:"#,
-            r#"call("toggle_viewer", { port_str:"#,
-            r#"call("watch_demo", { demo_name: demoName, port_str:"#,
-            r#"call("browse_folder", { kind, current_path:"#,
+            r#"call("start_extract", { demo_names: "#,
+            r#"call("start_trim", { demo_name: "#,
+            r#"call("get_task_log", { demo_name: "#,
+            r#"call("watch_demo", { name"#,
+            r#"call("show_file", { name"#,
+            r#"call("select_demo", { name"#,
+            r#"call("browse_folder", { kind"#,
+            r#"call("clear_folder", { kind"#,
+            r#"call("set_keep_maps", { keep: "#,
+            r#"call("set_viewer_in_browser", { on: "#,
+            r#"call("set_viewer_port", { port: "#,
         ] {
             assert!(script.contains(key), "missing argument contract: {key}");
         }
-
+        for value in ["chat", "players", "full", "replay"] {
+            assert!(
+                script.contains(&format!("\"{value}\"")),
+                "the page has no {value} wire value"
+            );
+        }
         let html = include_str!("../web/index.html");
-        for value in ["chat", "players", "synthetic", "simple", "full", "replay"] {
+        for value in ["synthetic", "simple"] {
             assert!(
                 html.contains(&format!(r#"value="{value}""#)),
                 "the page has no {value} wire value"

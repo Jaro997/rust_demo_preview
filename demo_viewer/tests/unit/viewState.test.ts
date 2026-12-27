@@ -2,6 +2,22 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ViewState } from '../../src/scene/viewState.ts';
 
+test('hidden player info takes lines and bodies through walls away, and the clean picture has its own switch', () => {
+  const views = new ViewState();
+  views.setPlayerOverlay(true);
+  views.setLookLines(true);
+  assert.deepEqual([views.infoHidden, views.lookLines, views.playerOverlay], [false, true, true]);
+  views.rules = { ...views.rules, infoHidden: true };
+  assert.deepEqual([views.infoHidden, views.lookLines, views.playerOverlay], [true, false, false]);
+  views.cleanInfoHidden = false;
+  assert.equal(views.infoHidden, false, 'I in the clean picture shows the names');
+  views.rules = { ...views.rules, infoHidden: false };
+  views.cleanInfoHidden = true;
+  assert.equal(views.infoHidden, true);
+  const terrain = { visible: true, material: 'gray' as const, wireframe: false };
+  assert.equal(views.viewToggles(terrain).overlayPlayers, true, 'the toggles themselves stay');
+});
+
 test('view state stores toggles and rebuilds the per-frame settings', () => {
   const views = new ViewState();
   const terrain = { visible: false, material: 'gray' as const, wireframe: true };

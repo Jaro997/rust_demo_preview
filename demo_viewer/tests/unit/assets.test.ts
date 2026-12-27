@@ -238,6 +238,14 @@ test('resolveAsset prefers the exact skin or grade binding and labels fallbacks'
   assert.equal(resolveAsset(catalog, 200, null, '0')?.model, 'base');
   assert.equal(resolveAsset(catalog, 200, null, '0')?.fallback, undefined);
   assert.equal(resolveAsset(catalog, 300, null, '0'), undefined, 'no binding resolves');
+
+  // Other skins are paint, which needs the files of the game. Building parts have models for theirs.
+  assert.equal(resolveAsset(catalog, 200, null, '77')?.model, 'base');
+  const installed = { ...catalog, models: Object.fromEntries(Object.entries(catalog.models).map(([key, entry]) => [key, { ...entry, local: key }])) };
+  assert.equal(resolveAsset(installed, 200, null, '77')?.model, 'base|skin:77');
+  assert.equal(resolveAsset(installed, 200, null, '77')?.fallback, undefined);
+  assert.equal(resolveAsset(installed, 200, null, '0')?.model, 'base');
+  assert.equal(resolveAsset(installed, 100, 1, '77')?.model, 'wood');
   assert.equal(resolveAsset(catalog, -1, 1, '0'), undefined);
   assert.equal(resolveAsset(catalog, 1.5, 1, '0'), undefined);
   assert.equal(resolveAsset(catalog, 0x1_0000_0000, 1, '0'), undefined);

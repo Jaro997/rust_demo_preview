@@ -1,15 +1,15 @@
 // Testable playback controller: clock/transitions, presentation, selection,
-// follow, and log exports (DOM/scene injected). The clock and shortcut rules
-// live in playback.ts and shortcuts.ts.
-import { formatMs, type TimeMode, type DownloadHost } from '../utils.ts';
+// follow, and log exports (DOM/scene injected). The clock rules live in playback.ts,
+// and what the keys do with them in timeControls.ts.
+import { timeLabel, type DownloadHost } from '../utils.ts';
 import type { ReplayInput } from '../replay/source.ts';
 import type { ReplayClientEvent } from '../replay/replayClient.ts';
-import type { AdvanceDelta, DecorPlacement, EarlyEntity, EntityLook, Manifest, PlayerCatalog, Snapshot, TerrainData } from '../replay/types.ts';
-import type { EntityVisual, SceneWarning } from '../scene/worldObjects.ts';
+import type { ActivityEvent, AdvanceDelta, DecorPlacement, EarlyEntity, EntityLook, Manifest, PlayerCatalog, Snapshot, TerrainData } from '../replay/types.ts';
+import type { SceneWarning } from '../scene/worldObjects.ts';
 import { LogExport, type ExportWorker } from '../replay/logExport.ts';
-import { DEFAULT_SPEED, PlaybackState, SPEED_PRESETS, type Phase } from './playback.ts';
-import { playbackShortcut, type PlaybackKey } from './shortcuts.ts';
+import { DEFAULT_SPEED, PlaybackState, SLOW_REPLAY_MS, SLOW_REPLAY_SPEED, SPEED_PRESETS, type Phase } from './playback.ts';
 import { SnapshotStage } from './snapshotStage.ts';
+import type { SoundSurface } from '../audio/replaySound.ts';
 
 type BenchmarkEvent = 'stall' | 'advance' | 'seek' | 'ready' | 'ended' | 'frame';
 
@@ -17,14 +17,19 @@ type BenchmarkEvent = 'stall' | 'advance' | 'seek' | 'ready' | 'ended' | 'frame'
 const UI_REFRESH_MS = 250;
 /** Warning refresh interval (ms). */
 const WARNING_REFRESH_MS = 1000;
-/** Advance stall thresholds (ms) and the rate above which the looser one applies. */
-const STALL_MS = 120;
-const STALL_MS_FAST = 350;
-const FAST_SPEED = 15;
+/** The clock stops when a state is late by this much (ms). It goes on through shorter
+ * waits: the next state then reaches further, so no event and no time is lost. */
+const STALL_MS = 350;
+/** One frame counts as at most this much waiting (ms). A slow page keeps an answer that
+ * has long come from being read, and that is no reason to stop the clock. */
+const FRAME_WAIT_MS = 60;
 /** Frames per benchmark pacing line. */
 const FRAME_LOG_BATCH = 30;
 /** Delay before benchmark autoplay (ms). */
 const AUTOPLAY_DELAY_MS = 100;
+/** One frame of the keys , and . (ms). */
+const FRAME_STEP_MS = 33;
+const HIDDEN_PAUSE = 'Paused while the window was hidden.';
 
 /** ReplayClient-shaped transport (fake-substitutable in tests). */
 export interface PlaybackClient {
@@ -34,67 +39,62 @@ export interface PlaybackClient {
   open(file: ReplayInput): void;
   seek(tMs: number): void;
   advance(tMs: number, afterSeq: number, speed?: number): void;
-  cancelPending(): void;
   close(): void;
-}
-
-export interface SceneControls {
-  speed: number;
-  fov: number;
-  readonly position: [number, number, number];
-  readonly camera: unknown;
-  setPosition(position: [number, number, number]): void;
-  setOrbitTarget(target: [number, number, number] | null): void;
-  frameTarget(target: [number, number, number]): void;
 }
 
 /** The UI surface the controller drives (mirrors the ReplayUI facade). */
 export interface ViewSurface {
   setPhase(phase: Phase, reason?: string): void;
-  setPlayIcon(playing: boolean): void;
+  setPlaying(playing: boolean): void;
   setLogStatus(message: string): void;
   setActivityExportBusy(busy: boolean): void;
   reset(): void;
-  /** Show a concrete playback rate in the speed selector. */
-  setSpeed(value: number): void;
+  /** Show the playback rate. `slowReplay` tells that the slow replay chose it. */
+  setSpeed(value: number, slowReplay: boolean): void;
+  /** The demo jumps to this time, and its picture is not there yet. */
+  setTarget(tMs: number): void;
   show(snapshot: Snapshot, duration: number): void;
-  showFps(fps: number): void;
-  showCamera(position: [number, number, number]): void;
   setWarnings(messages: readonly string[]): void;
   setManifest(manifest: Manifest, fileName?: string): void;
   setPlayers(players: PlayerCatalog): void;
+  /** Add player events of the open demo. `complete` tells that no more follow. */
+  addActivity(rows: readonly ActivityEvent[], complete: boolean): void;
   selectedEntity(): string | null;
-  timeMode(): TimeMode;
 }
 
 /** The scene surface the controller pushes state to. */
 export interface SceneSurface {
-  readonly controls: SceneControls;
-  readonly entities: readonly EntityVisual[];
   readonly warnings: readonly SceneWarning[];
   setTerrain(data: TerrainData | null): Promise<void>;
   expectTerrain(): void;
   setDecor(placements: readonly DecorPlacement[] | null): void;
+  setMapSeed(seed: number | null): void;
   prepareModels(looks: readonly EntityLook[]): void;
   addEarlyBases(rows: readonly EarlyEntity[]): void;
   reset(): void;
   update(dtSeconds: number): void;
+  /** The same in pieces. Each one tells the name of the next. */
+  work(dtSeconds: number): Iterable<string>;
   dispose(): void;
   setSnapshot(snapshot: Snapshot): void;
   applyDelta(delta: AdvanceDelta, poseMs?: number): void;
   movePoses(poseMs: number): void;
   setSelection(entity: string | null): void;
-  getEntityVisual(entity: string): EntityVisual | undefined;
 }
 
 export interface ViewerControllerDeps {
   state: PlaybackState;
   view: ViewSurface;
   scene: SceneSurface;
+  sound?: SoundSurface;
   clientFactory: () => PlaybackClient;
   exportWorkerFactory: () => ExportWorker;
   download: DownloadHost;
   defer: (callback: () => void, ms: number) => void;
+  /** Moves the camera with its player. Runs after the poses and before the picture. */
+  moveCamera?: () => void;
+  /** Start playing as soon as a replay is ready. */
+  autoplay?: boolean;
   /** Playback benchmark mode: logs frame pacing and worker timing. */
   benchmark?: boolean;
   /** Playback rate to keep during the benchmark. Validated by the entry point. */
@@ -104,12 +104,13 @@ export interface ViewerControllerDeps {
 }
 
 /** The drawn movements are this far behind the clock (ms), so that the state for a
- * frame is already there. The delay follows the slowest replies: it grows when a
- * state is late, and shrinks slowly when all come in time. */
+ * frame is already there. A late state holds the picture once and makes the delay as
+ * long as it was late, so the picture goes on from there without a jump. */
 const MIN_POSE_LAG_MS = 30, MAX_POSE_LAG_MS = 200;
-/** Change of the delay per millisecond. The picture runs at most this much slower
- * or faster while the delay changes. */
-const LAG_GROWTH = 0.15, LAG_DECAY = 0.01;
+/** The delay shrinks by this much per millisecond while all states come in time. */
+const LAG_DECAY = 0.004;
+
+const readingUpTo = (tMs: number): string => `Reading the demo up to ${timeLabel(tMs)}`;
 
 function formatWarning(warning: SceneWarning): string {
   return `${warning.code}: ${warning.message}${warning.count && warning.count > 1 ? ` (${warning.count})` : ''}`;
@@ -121,9 +122,12 @@ export class ViewerController {
 
   private readonly view: ViewSurface;
   private readonly scene: SceneSurface;
+  private readonly sound: SoundSurface | undefined;
   private readonly clientFactory: () => PlaybackClient;
   private readonly defer: (callback: () => void, ms: number) => void;
   private readonly download: DownloadHost;
+  private readonly moveCamera: () => void;
+  private readonly autoplay: boolean;
   private readonly benchmark: boolean;
   private readonly benchmarkAutoplay: boolean;
   private readonly speedAfterReset: number;
@@ -133,7 +137,12 @@ export class ViewerController {
   /** Client generation at the last request, re-verified around awaits. */
   private gateGeneration = 0;
   private session = 0;
+  /** Time where the open replay starts, and if it plays then. */
+  private startMs = 0;
+  private startPlaying = false;
   private fileBlob: ReplayInput | undefined;
+  /** Waits for the first picture of the running jump. */
+  private onArrival: (() => void) | null = null;
   /** Terrain changes run one after another, in the order of their arrival. */
   private terrainReady: Promise<void> = Promise.resolve();
   private readonly stage = new SnapshotStage();
@@ -147,8 +156,6 @@ export class ViewerController {
   private lastUI = -Infinity;
   private lastWarnings = 0;
   private lastFrame = 0;
-  private fpsFrames = 0;
-  private fpsStart = 0;
   private benchmarkFrames = 0;
   private benchmarkFrameMs = 0;
 
@@ -156,16 +163,18 @@ export class ViewerController {
     this.state = deps.state;
     this.view = deps.view;
     this.scene = deps.scene;
+    this.sound = deps.sound;
     this.clientFactory = deps.clientFactory;
     this.defer = deps.defer;
     this.download = deps.download;
+    this.moveCamera = deps.moveCamera ?? (() => undefined);
+    this.autoplay = deps.autoplay ?? false;
     this.benchmark = deps.benchmark ?? false;
     this.benchmarkAutoplay = deps.benchmarkAutoplay ?? false;
     const benchmarkSpeed = this.benchmark ? deps.benchmarkSpeed : undefined;
     this.speedAfterReset = benchmarkSpeed ?? DEFAULT_SPEED;
     this.state.speed = this.speedAfterReset;
     this.lastFrame = this.state.time();
-    this.fpsStart = this.state.time();
     this.log = new LogExport({
       view: deps.view,
       download: deps.download,
@@ -179,22 +188,48 @@ export class ViewerController {
 
   private get snapshot(): Omit<Snapshot, 'entities'> | undefined { return this.stage.snapshot; }
 
+  /** Players and all rows of the present moment. */
+  get moment(): SnapshotStage['moment'] { return this.stage.moment; }
+
+  /** Time that the next step or jump starts from: the target of a running request, or the
+   * time of the picture. */
+  get cursorMs(): number { return this.state.pending ? this.state.lastTarget : this.snapshot?.tMs ?? 0; }
+
   // ---------------------- file lifecycle ----------------------
 
-  openFile(file: ReplayInput): void {
+  /** Number of files that were opened so far. */
+  get opened(): number { return this.session; }
+
+  /** Change how a file starts that is still loading. */
+  setStart({ startMs, play }: { startMs?: number; play?: boolean }): void {
+    if (this.snapshot) {
+      // The file is there, and only the picture of its start is missing.
+      if (play !== undefined) { if (play) this.resume(); else this.pause(); }
+      if (startMs !== undefined) this.seek(startMs);
+      return;
+    }
+    this.startMs = startMs ?? this.startMs;
+    this.startPlaying = play ?? this.startPlaying;
+  }
+
+  /** Open a replay and play it, from `startMs` when it is given. */
+  openFile(file: ReplayInput, startMs = 0): void {
     this.stopClient();
     this.log.invalidate();
     this.scene.reset();
+    this.sound?.reset();
     this.view.reset();
     this.applyResetSpeed();
     this.clearState();
     this.fileBlob = file;
+    this.startMs = startMs;
+    this.startPlaying = this.autoplay;
     this.session++;
     const client = this.clientFactory();
     this.client = client;
     client.setTimingEnabled(this.benchmark);
     this.watch(client, this.session);
-    this.setPhase('loading');
+    this.setPhase('loading', startMs > 0 ? readingUpTo(startMs) : '');
     this.begin('open', 0);
   }
 
@@ -207,6 +242,7 @@ export class ViewerController {
     this.setPhase('error', message);
     this.stopClient();
     this.scene.reset();
+    this.sound?.reset();
   }
 
   dispose(): void {
@@ -215,13 +251,14 @@ export class ViewerController {
     this.stopClient();
     this.log.invalidate();
     this.clearState();
+    this.sound?.dispose();
     this.scene.dispose();
   }
 
   /** view.reset() restores the default rate; re-assert the effective rate. */
   private applyResetSpeed(): void {
     this.state.speed = this.speedAfterReset;
-    this.view.setSpeed(this.speedAfterReset);
+    this.view.setSpeed(this.speedAfterReset, false);
   }
 
   // ---------------------- playback ----------------------
@@ -232,103 +269,177 @@ export class ViewerController {
   }
 
   pause(reason = ''): void {
+    if (this.state.pendingKind === 'seek') {
+      this.playAfterJump(false, reason);
+      this.sound?.frame(this.poseMs, false, this.state.speed);
+      return;
+    }
     if (!this.state.playing && this.state.phase !== 'buffering') {
       // A hidden tab must not replace the loading overlay with "paused".
       if (this.state.phase === 'ready' || this.state.phase === 'paused' || this.state.phase === 'ended') this.setPhase(this.state.phase === 'ended' ? 'ended' : 'paused', reason);
       return;
     }
+    // A pending 'advance' is not canceled: its reply lands both sides together.
     this.state.playing = false;
     this.state.pauseReason = reason;
     this.state.anchorReplay = this.snapshot?.tMs ?? 0;
-    // A pending 'advance' is not canceled: its reply lands both sides together.
-    if (this.state.pending && this.state.pendingKind !== 'advance') {
-      this.client?.cancelPending();
-      this.state.settle();
-    }
     this.setPhase('paused', reason);
+    // A hidden tab gets no more pictures that would tell it.
+    this.sound?.frame(this.poseMs, false, this.state.speed);
     this.present(true);
   }
 
   resume(): void {
     if (!this.snapshot || this.state.duration === 0) return;
-    if (this.state.phase === 'ended' || this.snapshot.tMs >= this.state.duration) {
-      this.state.playing = true;
-      this.state.pauseReason = '';
-      this.state.anchorClock(0);
-      this.setPhase('seeking', 'Restarting from the beginning…');
-      this.begin('seek', 0);
+    if (this.state.pendingKind === 'seek') {
+      this.playAfterJump(true);
       return;
     }
     this.state.playing = true;
     this.state.pauseReason = '';
+    if (this.state.phase === 'ended' || this.snapshot.tMs >= this.state.duration) {
+      this.goTo(0);
+      return;
+    }
     this.state.anchorClock(this.snapshot.tMs);
     this.setPhase('playing');
   }
 
-  seek(tMs: number): void {
+  /** A jump always arrives. Play and pause only choose what happens at its target. */
+  private playAfterJump(playing: boolean, pauseReason = ''): void {
+    this.state.playing = playing;
+    this.state.pauseReason = pauseReason;
+    this.view.setPlaying(playing);
+  }
+
+  /** Jump to a time. `then` runs with the first picture of it, before it is drawn, unless
+   * a newer jump comes first. */
+  seek(tMs: number, then: (() => void) | null = null): void {
+    this.endSlowReplay();
+    this.goTo(tMs, then);
+  }
+
+  private goTo(tMs: number, then: (() => void) | null = null): void {
     if (!this.client || !this.snapshot) return;
     const target = this.state.clampTarget(tMs);
-    this.setPhase('seeking', `Seeking to ${formatMs(target, this.view.timeMode())}…`);
+    this.onArrival = then;
+    this.view.setTarget(target);
+    // The card of a demo that starts at a raid stays until the first picture is there.
+    if (this.state.phase === 'loading') this.setPhase('loading', readingUpTo(target));
+    else this.setPhase('seeking');
     this.begin('seek', target);
   }
 
-  /** Change the playback rate, keeping the clock position at the change. */
-  onSpeedChange(next: number): void {
+  /** Go forward or back. A held key waits for the picture of its last step, so it cannot
+   * run away. False when nothing moved. */
+  skip(ms: number, held: boolean): boolean {
+    const from = this.cursorMs, target = this.state.clampTarget(from + ms);
+    if (!this.snapshot || (held && this.state.pending) || target === from) return false;
+    this.seek(target);
+    return true;
+  }
+
+  /** The keys , and . always go one frame, and a demo that plays stops for it. They also
+   * work inside the slow replay. False when nothing moved. */
+  step(direction: 1 | -1, held: boolean): boolean {
+    if (!this.snapshot) return false;
+    // While a demo plays, the picture is a little behind the rows, and the step goes on from the picture.
+    const reached = this.cursorMs, from = this.state.playing ? Math.min(reached, Math.round(this.poseMs)) : reached;
+    if (this.state.playing) this.pause();
+    const wanted = this.state.clampTarget(from + direction * FRAME_STEP_MS);
+    const target = Math.min(wanted, this.state.slowReplay?.untilMs ?? wanted);
+    if ((held && this.state.pending) || target === from) return false;
+    if (target < reached) this.goTo(target);
+    else {
+      this.onArrival = null;
+      if (this.state.phase === 'seeking') this.view.setTarget(target);
+      this.begin('advance', target);
+    }
+    return true;
+  }
+
+  /** Change the playback rate, keeping the clock position at the change. It also ends the
+   * slow replay. */
+  setSpeed(next: number): void {
     if (!SPEED_PRESETS.includes(next)) return;
+    this.state.slowReplay = null;
+    this.changeSpeed(next);
+  }
+
+  private changeSpeed(next: number): void {
     const now = this.state.time();
     if (this.state.playing && this.snapshot && this.state.phase === 'playing') {
       this.state.anchorReplay = Math.min(this.state.duration, Math.max(this.snapshot.tMs, this.state.clockPosition(now)));
     } else this.state.anchorReplay = this.snapshot?.tMs ?? 0;
     this.state.anchorReal = now;
     this.state.speed = next;
+    this.view.setSpeed(next, this.state.slowReplay !== null);
   }
 
-  // ---------------------- selection / follow ----------------------
+  /** Play the last seconds slowly up to this moment. While that runs, the same seconds
+   * begin again. False at the start of the demo. */
+  replaySlowly(): boolean {
+    const untilMs = this.cursorMs;
+    if (!this.snapshot || (!this.state.slowReplay && untilMs === 0)) return false;
+    if (!this.state.slowReplay) {
+      this.state.slowReplay = { fromMs: Math.max(0, untilMs - SLOW_REPLAY_MS), untilMs, speed: this.state.speed, playing: this.state.playing };
+      this.changeSpeed(SLOW_REPLAY_SPEED);
+    }
+    this.state.playing = true;
+    this.state.pauseReason = '';
+    this.goTo(this.state.slowReplay!.fromMs);
+    return true;
+  }
 
+  /** The speed from before the slow replay is back at once. */
+  endSlowReplay(): void {
+    if (this.state.slowReplay) this.setSpeed(this.state.slowReplay.speed);
+  }
+
+  // ---------------------- selection ----------------------
+
+  /** Mark the selected player. The camera stays where it is. */
   onSelect(entity: string | null): void {
     this.scene.setSelection(entity);
+    this.sceneSelection = entity;
     this.present(true);
-    const p = entity ? this.scene.getEntityVisual(entity)?.position : undefined;
-    if (p) this.scene.controls.frameTarget([p[0], p[1], p[2]]);
-    // Follow mode tracks the store selection; the frame loop resolves the key.
-  }
-
-  onFollowToggle(enabled: boolean): void {
-    this.state.following = enabled;
-    if (!enabled) this.scene.controls.setOrbitTarget(null);
   }
 
   // ---------------------- global events ----------------------
 
+  /** A hidden window pauses the demo, and says so when it is back. */
   onVisibility(hidden: boolean): void {
-    if (hidden && (this.state.playing || this.state.pending)) this.pause('Paused because this tab is hidden.');
-  }
-
-  /** Apply playback shortcuts (DOM check lives in the adapter). */
-  handleShortcutKey(event: PlaybackKey, editing: boolean): void {
-    playbackShortcut(event, {
-      hasSnapshot: () => !!this.snapshot,
-      cursorMs: () => this.snapshot?.tMs ?? 0,
-      durationMs: () => this.state.duration,
-      togglePlay: () => this.togglePlay(),
-      seek: (tMs) => this.seek(tMs),
-    }, editing);
+    if (hidden) {
+      if (this.state.playing) this.pause(HIDDEN_PAUSE);
+    } else if (!this.state.playing && this.state.pauseReason === HIDDEN_PAUSE) {
+      this.state.pauseReason = '';
+      this.view.setLogStatus(HIDDEN_PAUSE);
+    }
   }
 
   // ---------------------- frame loop ----------------------
 
   frame(now: number): void {
     if (this.state.disposed) return;
+    this.scene.update(this.advance(now));
+    this.hear();
+  }
+
+  /** The same work in pieces, so that something else can happen in between. Each piece tells
+   * the name of the next one. */
+  *work(now: number): Generator<string, void> {
+    if (this.state.disposed) return;
+    yield* this.scene.work(this.advance(now));
+    yield 'sound';
+    this.hear();
+  }
+
+  /** Bring the replay and the camera to this moment. Returns the seconds since the last one. */
+  private advance(now: number): number {
     this.flushPresentation(now);
     const raw = now - this.lastFrame;
     const dt = Math.max(0, Math.min(raw / 1000, 0.1));
     this.lastFrame = now;
-    this.fpsFrames++;
-    if (now - this.fpsStart >= 1000) {
-      this.view.showFps(this.fpsFrames / ((now - this.fpsStart) / 1000));
-      this.fpsFrames = 0;
-      this.fpsStart = now;
-    }
     if (this.benchmark && this.snapshot) {
       this.benchmarkFrames++;
       this.benchmarkFrameMs += raw;
@@ -340,11 +451,11 @@ export class ViewerController {
     }
     if (this.state.playing && this.snapshot) {
       if (this.state.pending) {
-        const stallMs = this.state.speed >= FAST_SPEED ? STALL_MS_FAST : STALL_MS;
-        if (this.state.phase === 'playing' && now - this.state.requestReal > stallMs) {
+        this.state.waitedMs += Math.min(raw, FRAME_WAIT_MS);
+        if (this.state.phase === 'playing' && this.state.waitedMs > STALL_MS) {
           this.state.anchorReplay = this.snapshot.tMs;
           this.state.anchorReal = now;
-          this.setPhase('buffering', 'Playback clock paused while data loads.');
+          this.setPhase('buffering');
           this.logBenchmark('stall', { kind: this.state.pendingKind ?? null, tMs: this.snapshot.tMs, target: this.state.lastTarget });
         }
       } else if (this.state.phase === 'playing' || this.state.phase === 'buffering') {
@@ -353,15 +464,14 @@ export class ViewerController {
       }
       if (this.snapshot.tMs >= this.state.duration && this.state.playing) this.finishPlayback();
     }
-    this.scene.update(dt);
-    // Follow mode orbits the store-selected player's resolved world position. A
-    // missing player (despawn or pending respawn) holds the camera still.
-    if (this.state.following) {
-      const followed = this.view.selectedEntity();
-      const position = followed ? this.scene.getEntityVisual(followed)?.position : undefined;
-      if (position) this.scene.controls.setOrbitTarget([position[0], position[1] + 0.9, position[2]]);
-    } else this.scene.controls.setOrbitTarget(null);
-    this.view.showCamera(this.scene.controls.position);
+    this.moveCamera();
+    return dt;
+  }
+
+  private hear(): void {
+    // The picture stands while data is late, but the sounds go on, as in the game.
+    const { playing, phase } = this.state;
+    this.sound?.frame(this.poseMs, playing && (phase === 'playing' || phase === 'buffering'), this.state.speed);
   }
 
   // ---------------------- internal: transport ----------------------
@@ -386,6 +496,7 @@ export class ViewerController {
       case 'advance': this.onPlaybackReply(event); return;
       case 'looks': this.scene.prepareModels(event.looks); return;
       case 'early-bases': this.scene.addEarlyBases(event.rows); return;
+      case 'activity-rows': this.view.addActivity(event.rows, event.complete); return;
       case 'terrain': void this.onLateTerrain(event, currentSession); return;
       case 'details':
         this.view.setManifest(event.manifest, this.fileBlob?.name);
@@ -405,7 +516,11 @@ export class ViewerController {
   }
 
   private applyTerrain(terrain: TerrainData | null, currentSession: number): Promise<void> {
-    const applied = this.terrainReady.then(() => currentSession === this.session ? this.scene.setTerrain(terrain) : undefined);
+    const applied = this.terrainReady.then(() => {
+      if (currentSession !== this.session) return;
+      this.sound?.setGround(terrain?.ground ?? null);
+      return this.scene.setTerrain(terrain);
+    });
     this.terrainReady = applied.catch(() => undefined);
     return applied;
   }
@@ -416,6 +531,7 @@ export class ViewerController {
     if (currentSession !== this.session || this.client?.gate.generation !== this.gateGeneration) return;
     this.state.duration = event.manifest.durationMs;
     this.view.setManifest(event.manifest, this.fileBlob?.name);
+    if (this.startMs > 0) this.view.setTarget(this.state.clampTarget(this.startMs));
     this.view.setPlayers(event.players);
     // A log export reads the open session instead of sending the demo again.
     if (event.session !== undefined && this.fileBlob) this.fileBlob = { name: this.fileBlob.name, session: event.session };
@@ -427,13 +543,20 @@ export class ViewerController {
     }
     if (currentSession !== this.session || this.client?.gate.generation !== this.gateGeneration) return;
     if (event.session !== undefined && event.terrain === null && event.manifest.terrain !== null) this.scene.expectTerrain();
+    this.scene.setMapSeed(event.manifest.map.seed);
     this.scene.setDecor(event.manifest.decor);
+    this.sound?.open(event.session ?? null);
     this.stage.applyFull(event.snapshot);
     this.state.settle();
     this.state.anchorClock(event.snapshot.tMs);
-    this.present(true);
-    this.setPhase('ready');
+    // The first picture of a demo that starts later is that of its start, not that of 0:00.
+    if (this.startMs > 0) this.goTo(this.startMs);
+    else {
+      this.present(true);
+      this.setPhase('ready');
+    }
     this.logBenchmark('ready', { durationMs: this.state.duration });
+    if (this.startPlaying && !this.benchmark) this.resume();
     if (this.benchmark && this.benchmarkAutoplay) {
       this.defer(() => {
         if (this.state.phase === 'ready' && !this.state.playing) this.resume();
@@ -446,6 +569,7 @@ export class ViewerController {
     this.state.settle();
     if (event.type === 'snapshot') {
       this.stage.applyFull(event.snapshot);
+      this.finishSlowReplay(event.snapshot.tMs);
       this.logBenchmark('seek', { tMs: event.snapshot.tMs, latency: Math.round(this.state.time() - this.state.requestReal), timing: event.timing });
       if (this.state.playing) {
         if (event.snapshot.tMs >= this.state.duration) {
@@ -454,9 +578,10 @@ export class ViewerController {
           this.state.anchorClock(event.snapshot.tMs);
           this.setPhase('playing');
         }
-      } else this.setPhase(this.state.phase === 'ended' ? 'ended' : 'paused');
+      } else this.setPhase(event.snapshot.tMs >= this.state.duration ? 'ended' : 'paused');
     } else {
       this.stage.applyDelta(event.delta);
+      this.finishSlowReplay(event.delta.tMs);
       this.logBenchmark('advance', {
         tMs: event.delta.tMs,
         latency: Math.round(this.state.time() - this.state.requestReal),
@@ -477,6 +602,15 @@ export class ViewerController {
     this.present(kind !== 'advance' || wasBuffering || !this.state.playing);
   }
 
+  /** The slow replay is back at its moment, and so are the speed and the pause. */
+  private finishSlowReplay(tMs: number): void {
+    const { slowReplay } = this.state;
+    if (!slowReplay || tMs < slowReplay.untilMs) return;
+    if (!slowReplay.playing) this.state.playing = false;
+    this.endSlowReplay();
+    this.state.anchorClock(tMs);
+  }
+
   private begin(kind: 'open' | 'seek' | 'advance', tMs: number): void {
     const client = this.client;
     if (!client) return;
@@ -493,10 +627,11 @@ export class ViewerController {
     this.state.clear();
     this.stage.clear();
     this.presentationPending = this.forcePresentation = false;
+    this.poseMs = 0;
+    this.onArrival = null;
     this.sceneSelection = null;
     this.lastUI = -Infinity;
     this.fileBlob = undefined;
-    this.scene.controls.setOrbitTarget(null);
   }
 
   private present(force: boolean): void {
@@ -511,8 +646,7 @@ export class ViewerController {
     this.poseReal = now;
     if (!this.state.playing || this.state.phase !== 'playing') return stateMs;
     const clock = this.state.clockPosition(now), late = Math.min((clock - stateMs) / this.state.speed, MAX_POSE_LAG_MS);
-    if (late > this.poseLagMs) this.poseLagMs = Math.min(late, this.poseLagMs + elapsed * LAG_GROWTH);
-    else this.poseLagMs = Math.max(late, MIN_POSE_LAG_MS, this.poseLagMs - elapsed * LAG_DECAY);
+    this.poseLagMs = Math.max(late, MIN_POSE_LAG_MS, this.poseLagMs - elapsed * LAG_DECAY);
     const behind = clock - this.poseLagMs * this.state.speed;
     return Math.min(stateMs, Math.max(behind, this.poseMs));
   }
@@ -534,14 +668,22 @@ export class ViewerController {
     if (update?.kind === 'full') {
       this.poseMs = snapshot.tMs;
       this.scene.setSnapshot(update.snapshot);
+      this.sound?.setSnapshot(update.snapshot);
     } else {
       this.poseMs = this.poseTime(now, snapshot.tMs);
-      if (update) this.scene.applyDelta(update.delta, this.poseMs);
-      else this.scene.movePoses(this.poseMs);
+      if (update) {
+        this.scene.applyDelta(update.delta, this.poseMs);
+        this.sound?.applyDelta(update.delta);
+      } else this.scene.movePoses(this.poseMs);
     }
     if (force || now - this.lastUI >= UI_REFRESH_MS) {
-      this.view.show(update?.kind === 'full' ? update.snapshot : { ...snapshot, entities: this.stage.entityList() }, this.state.duration);
+      this.view.show(this.stage.pageSnapshot(snapshot), this.state.duration);
       this.lastUI = now;
+    }
+    if (update?.kind === 'full' && this.state.pendingKind !== 'seek') {
+      const { onArrival } = this;
+      this.onArrival = null;
+      onArrival?.();
     }
     const selection = this.view.selectedEntity();
     if (selection !== this.sceneSelection) {
@@ -557,7 +699,7 @@ export class ViewerController {
   private setPhase(next: Phase, reason = ''): void {
     if (!this.state.transition(next, reason)) return;
     this.view.setPhase(next, this.state.displayReason(next, reason));
-    this.view.setPlayIcon(this.state.playing);
+    this.view.setPlaying(this.state.playing);
   }
 
   private finishPlayback(): void {
@@ -565,7 +707,7 @@ export class ViewerController {
     if (this.state.pendingKind === 'seek') return;
     this.state.playing = false;
     this.logBenchmark('ended', { tMs: this.state.duration });
-    this.setPhase('ended', 'End of replay.');
+    this.setPhase('ended');
   }
 
   private logBenchmark(event: BenchmarkEvent, data: Record<string, unknown> = {}): void {

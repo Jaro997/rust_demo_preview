@@ -19,7 +19,8 @@ use crate::contract::{
 };
 use crate::limits::{MAX_TERRAIN_HEIGHT_SIDE, MAX_TERRAIN_SURFACE};
 use crate::replay::players::PlayerCatalog;
-use crate::state::{self, CheckpointRecord, World};
+use crate::state::{CheckpointRecord, DeathRule, World, derive_activity_by};
+use crate::terrain::check_ground;
 
 /// PNG file signature.
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -193,8 +194,8 @@ impl<'a> ActivityLog<'a> {
         }
     }
 
-    /// Borrow the next row, or `None` at the log end.
-    fn next(
+    /// Borrow the next row and keep its place, or `None` at the log end.
+    fn peek(
         &mut self,
         archive: &mut ZipArchive<File>,
     ) -> Result<Option<&ActivityEvent>, ReplayError> {
@@ -210,9 +211,19 @@ impl<'a> ActivityLog<'a> {
             self.chunk = chunk;
             self.position = 0;
         }
-        let row = &self.chunk[self.position];
+        Ok(self.chunk.get(self.position))
+    }
+
+    /// Borrow the next row, or `None` at the log end.
+    fn next(
+        &mut self,
+        archive: &mut ZipArchive<File>,
+    ) -> Result<Option<&ActivityEvent>, ReplayError> {
+        if self.peek(archive)?.is_none() {
+            return Ok(None);
+        }
         self.position += 1;
-        Ok(Some(row))
+        Ok(self.chunk.get(self.position - 1))
     }
 
     /// Consume and check the remaining chunks; true when any row remains.
@@ -223,14 +234,44 @@ impl<'a> ActivityLog<'a> {
     }
 }
 
+/// Activity rows that one [`DeathRule`] gives.
+struct Derivation {
+    rule: DeathRule,
+    died: FxHashSet<EntityKey>,
+    disconnected: FxHashSet<EntityKey>,
+    next_seq: u64,
+}
+
+impl Derivation {
+    fn new(rule: DeathRule) -> Self {
+        Self {
+            rule,
+            died: FxHashSet::default(),
+            disconnected: FxHashSet::default(),
+            next_seq: 0,
+        }
+    }
+
+    fn rows(&mut self, world: &World, event: &Event) -> Vec<ActivityEvent> {
+        derive_activity_by(
+            self.rule,
+            world.entities(),
+            event,
+            &mut self.died,
+            &mut self.disconnected,
+            &mut self.next_seq,
+        )
+    }
+}
+
 /// State kept across the validation stream.
 struct ValidationRun<'a> {
     chat: EventLog<'a>,
     stats: EventLog<'a>,
     activity: ActivityLog<'a>,
-    died: FxHashSet<EntityKey>,
-    disconnected: FxHashSet<EntityKey>,
-    next_activity_seq: u64,
+    derived: Derivation,
+    /// The rule of older files, until the log shows which rule it follows.
+    older: Option<Derivation>,
     catalog: PlayerCatalog,
 }
 
@@ -241,9 +282,8 @@ impl<'a> ValidationRun<'a> {
             chat: EventLog::new(&manifest.aux.chat, manifest.duration_ms, "chat.message"),
             stats: EventLog::new(&manifest.aux.stats, manifest.duration_ms, "stat.event"),
             activity: ActivityLog::new(&manifest.aux.activity, manifest.duration_ms),
-            died: FxHashSet::default(),
-            disconnected: FxHashSet::default(),
-            next_activity_seq: 0,
+            derived: Derivation::new(DeathRule::AllDeaths),
+            older: Some(Derivation::new(DeathRule::ValueOnly)),
             // The manifest ID keeps its recorded source, which is not the
             // demo header for every archive.
             catalog: PlayerCatalog::from_manifest(manifest.demo.recorder_id.0.map(|id| id.0)),
@@ -254,7 +294,6 @@ impl<'a> ValidationRun<'a> {
         &mut self,
         archive: &mut ZipArchive<File>,
         event: &Event,
-        derived: Vec<ActivityEvent>,
     ) -> Result<(), ReplayError> {
         if matches!(event, Event::Chat(_)) {
             check_one_aux(&mut self.chat, archive, event, "chat log")?;
@@ -262,11 +301,32 @@ impl<'a> ValidationRun<'a> {
         if matches!(event, Event::Stat(_)) {
             check_one_aux(&mut self.stats, archive, event, "stat log")?;
         }
-        for found in derived {
-            let Some(next) = self.activity.next(archive)? else {
-                return Err(aux_mismatch("activity log"));
-            };
-            if *next != found {
+        Ok(())
+    }
+
+    /// Compare the activity rows of `event` with the log. `world` is the state
+    /// before the event.
+    ///
+    /// Where the two rules differ for the first time, the next row of the log
+    /// tells which one holds. The other rule is dropped, so a log cannot mix them.
+    fn check_activity(
+        &mut self,
+        archive: &mut ZipArchive<File>,
+        world: &World,
+        event: &Event,
+    ) -> Result<(), ReplayError> {
+        let mut rows = self.derived.rows(world, event);
+        if let Some(mut older) = self.older.take() {
+            let older_rows = older.rows(world, event);
+            if older_rows == rows {
+                self.older = Some(older);
+            } else if self.activity.peek(archive)? != rows.first() {
+                self.derived = older;
+                rows = older_rows;
+            }
+        }
+        for found in &rows {
+            if self.activity.next(archive)? != Some(found) {
                 return Err(aux_mismatch("activity log"));
             }
         }
@@ -336,18 +396,12 @@ impl ReplayArchive {
                     };
                     Self::check_world_checkpoint_in(&mut archive, &world, pending)?;
                 }
-                let derived = state::derive_activity(
-                    world.entities(),
-                    event,
-                    &mut run.died,
-                    &mut run.disconnected,
-                    &mut run.next_activity_seq,
-                );
+                run.check_activity(&mut archive, &world, event)?;
                 world
                     .apply_validated(event)
                     .map_err(ReplayError::Contract)?;
                 run.catalog.observe(event)?;
-                run.check_aux(&mut archive, event, derived)?;
+                run.check_aux(&mut archive, event)?;
             }
         }
         for pending in checkpoints {
@@ -416,7 +470,8 @@ impl ReplayArchive {
         };
         let metadata = read_terrain_metadata(archive, terrain)?;
         check_terrain_heights(archive, terrain, &metadata)?;
-        check_terrain_surface(archive, terrain, &metadata)
+        check_terrain_surface(archive, terrain, &metadata)?;
+        check_terrain_ground(archive, terrain)
     }
 
     /// Validate and return a copy of the manifest.
@@ -560,11 +615,26 @@ fn check_terrain_surface(
     )
 }
 
+fn check_terrain_ground(
+    archive: &mut ZipArchive<File>,
+    terrain: &contract::TerrainIndex,
+) -> Result<(), ReplayError> {
+    let Some(entry) = &terrain.ground else {
+        return Ok(());
+    };
+    let ground = read_entry_bounded(archive, &entry.path, entry.bytes)?;
+    check_ground(&ground).map_err(|reason| {
+        ArchiveError::new("terrain ground", reason)
+            .at(&entry.path)
+            .into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::replay::export::test_helpers::{
-        ExportInputs, export_events, fixture_events, temp_output,
+        ExportInputs, export_events, fixture_events, synthetic_terrain, temp_output,
     };
     use crate::replay::zip::{RawZipWriter, compress_entry};
     use crate::test_fixtures::test_header;
@@ -833,6 +903,84 @@ mod tests {
         );
     }
 
+    /// Combat change of player 0; the game omits the state of a live player.
+    fn combat_patch(seq: u64, state: Option<i32>) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "tMs": seq * 100, "seq": seq, "kind": "entity.patch", "entity": "100:0",
+            "set": {"combat": {"state": state, "health": 100, "maxHealth": null, "maxHealthOverride": null}},
+            "clear": []
+        }))
+        .expect("patch decodes")
+    }
+
+    /// Validate an archive of one player that dies three times and then leaves
+    /// the view, and of another one that leaves alive. The log keeps only the
+    /// rows `keep` of the four rows, with new numbers.
+    fn validate_with_rows(keep: &[usize]) -> Result<(), ReplayError> {
+        let (_dir, output) = temp_output();
+        let mut events = vec![spawn_player(0, 0, 0), spawn_player(1, 0, 1)];
+        events.extend((2..7).map(|seq| combat_patch(seq, (seq % 2 == 0).then_some(1))));
+        events.push(remove_player(7, 700, 0));
+        events.push(remove_player(8, 800, 1));
+        export_events(ExportInputs {
+            events,
+            header: &test_header(1_000, None),
+            output: &output,
+            input_bytes: 0,
+            terrain: None,
+        })
+        .expect("export works");
+
+        let mut manifest = ReplayArchive::open(&output)
+            .expect("archive opens")
+            .manifest()
+            .clone();
+        let mut entries = read_archive_entries(&output);
+        let item = &mut manifest.aux.activity[0];
+        let (_, data) = entries
+            .iter_mut()
+            .find(|(name, _)| *name == item.path)
+            .expect("the log is an entry");
+        let rows: Vec<ActivityEvent> = data
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("row decodes"))
+            .collect();
+        assert_eq!(rows.len(), 4, "three deaths and one player that left");
+        item.first_t_ms = rows[keep[0]].t_ms;
+        data.clear();
+        for (seq, index) in (0..).zip(keep) {
+            let row = ActivityEvent {
+                seq,
+                ..rows[*index].clone()
+            };
+            data.extend(serde_json::to_vec(&row).expect("row encodes"));
+            data.push(b'\n');
+            item.last_seq = seq;
+            item.last_t_ms = row.t_ms;
+        }
+        item.records = keep.len() as u64;
+        item.bytes = data.len() as u64;
+        write_manifest(&output, &manifest, entries);
+        ReplayArchive::open(&output)
+            .expect("edited archive opens")
+            .validate()
+    }
+
+    #[test]
+    fn validate_accepts_the_activity_log_of_either_death_rule() {
+        validate_with_rows(&[0, 1, 2, 3]).expect("a log with all deaths");
+        validate_with_rows(&[0, 3]).expect("a log of an older version");
+    }
+
+    #[test]
+    fn validate_rejects_an_activity_log_that_mixes_the_death_rules() {
+        for keep in [&[0, 1, 3][..], &[0, 2, 3], &[1, 2, 3], &[0, 1, 2], &[0]] {
+            let error = validate_with_rows(keep).expect_err("a row is missing");
+            assert!(error.to_string().contains("activity log"), "{error}");
+        }
+    }
+
     #[test]
     fn validate_rejects_a_changed_checkpoint_shard() {
         let (_dir, output) = chunked_archive();
@@ -1025,6 +1173,39 @@ mod tests {
             text.contains("chat log") && text.contains("differs from the timeline"),
             "the error names the log and the rule: {text}"
         );
+    }
+
+    #[test]
+    fn the_ground_part_is_optional_and_checked() {
+        let export = |ground: bool| {
+            let (dir, output) = temp_output();
+            let mut terrain = synthetic_terrain();
+            terrain.ground = terrain.ground.filter(|_| ground);
+            export_events(ExportInputs {
+                events: fixture_events(),
+                header: &test_header(31_000, None),
+                output: &output,
+                input_bytes: 0,
+                terrain: Some(&terrain),
+            })
+            .expect("export works");
+            (dir, output)
+        };
+        for ground in [false, true] {
+            let (_dir, output) = export(ground);
+            let archive = ReplayArchive::open(&output).expect("archive opens");
+            archive.validate().expect("the archive validates");
+            let index = archive.manifest().terrain.0.as_ref().expect("terrain");
+            assert_eq!(index.ground.is_some(), ground);
+        }
+        let (_dir, output) = export(true);
+        rewrite_entry(&output, "terrain/ground.bin", |mut data| {
+            data[0] ^= 1;
+            data
+        });
+        let archive = ReplayArchive::open(&output).expect("archive opens");
+        let error = archive.validate().expect_err("a damaged part");
+        assert!(error.to_string().contains("terrain/ground.bin"), "{error}");
     }
 
     fn chat_path(archive: &Path) -> String {

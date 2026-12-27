@@ -35,7 +35,7 @@ The rest of the archive supports the timeline:
 - **Side logs** for chat, stats, and player activity, so a reader can show a chat list without
   reading every event.
 - **The player catalog**, which maps each Steam ID to the names and entities that it had.
-- **Terrain**: a height grid and a color image of the map.
+- **Terrain**: a height grid and a color image of the map, and what its ground is made of.
 - **The manifest**, which indexes all of the above and records where the data came from and
   how complete it is.
 
@@ -54,6 +54,7 @@ aux/activity/000000.jsonl
 terrain/metadata.json
 terrain/heights.bin
 terrain/surface.png
+terrain/ground.bin
 ```
 
 | Path | What it holds |
@@ -63,7 +64,7 @@ terrain/surface.png
 | `checkpoints/NNNNNN/NNNNNN.jsonl` | One folder per checkpoint, with the world cut into shards |
 | `aux/players.json` | The player catalog. Always present |
 | `aux/chat/`, `aux/stats/`, `aux/activity/` | The side logs. Each one appears only when it has records |
-| `terrain/*` | The terrain. Appears only when the export found a map |
+| `terrain/*` | The terrain. Appears only when the export found a map. Archives from before `terrain/ground.bin` do not have that file |
 
 The rules for paths:
 
@@ -102,8 +103,8 @@ other than the ZIP64 local header offset, a nonzero start disk, and a ZIP versio
 
 `manifest.json` and `aux/players.json` each hold one compact JSON value. The event chunks, the
 side log chunks, and the checkpoint shards are [JSON Lines](https://jsonlines.org/) (JSONL):
-one JSON value per line, and every line ends with LF (`\n`). `terrain/heights.bin` is binary and
-`terrain/surface.png` is a PNG image.
+one JSON value per line, and every line ends with LF (`\n`). `terrain/heights.bin` and
+`terrain/ground.bin` are binary, and `terrain/surface.png` is a PNG image.
 
 All JSON follows these rules:
 
@@ -172,6 +173,7 @@ The other fields depend on the kind:
 | `convar.event` | `values` | |
 | `flags.event` | `targetId`, `flags` | |
 | `sync.event` | `targetId`, `syncKind`, `value` | `secondaryId` |
+| `signal.event` | `entity`, `signal` | `text`, `player` |
 | `group.event` | `targetId`, `token` | |
 | `token.event` | `token` | |
 | `voice.event` | `speakerId`, `bytes` | `file`, `offset` |
@@ -192,12 +194,20 @@ Notes on some kinds:
 - **`entity.remove`:** `reason` is always `"unknown"` in version 1.
 - **`fx.event`:** the pooled string name comes from `pooled_strings.json`, whose source is not
   recorded. See [Known limits and approximations](#known-limits-and-approximations).
+- **`signal.event`:** an animation that `entity` plays, such as a shot or a reload. `signal` is the
+  number in the game; `dem-format.md`, section "149: RPC", lists them. `player` is `entity` when that is
+  a player, or the player that holds it. Both are live entities at that time. A signal changes no
+  component.
 - **`voice.event`:** counts the voice bytes and never stores audio. `speakerId` is a decimal
   string of an unsigned 32-bit number. It is not checked to be a Steam ID.
 - **`sync.event`:** `syncKind` is the kind from the packet, unchanged. The decoder checks the kind
   for the 16-byte short form and the named form, but not for the 20-byte paired form.
 - **`chat.message` and `stat.event`:** each one is also copied to `aux/chat/` or `aux/stats/`.
   The main timeline still holds one copy of every event.
+
+An archive from before `signal.event`, `player.appearance`, and `emote` opens in every reader. A reader from
+before them rejects an archive that has one, because it accepts only the kinds and fields that it
+knows.
 
 A `sync.event` value is an object with a `type` tag and a `value` key. The `value` is never
 `null`:
@@ -258,7 +268,7 @@ vehicleModule  trainEngine  baseTrain  submarine  snowmobile  attackHeli  attack
 attackHeliRockets  baseBoat  dieselEngine  bike  smallEngine  playerBoat  steeringWheel
 mountedWeapon  cargoPlane  mlrs  vehicleLift  catapult  ballista  ballistaGun  batteringRam
 sleepingBagCamper  camperModule  diverPropulsionVehicle  gunWeaponMod  baseMelee
-timedExplosive  baseMountable
+timedExplosive  baseMountable  emote  environment
 ```
 
 The fields of each component are defined by the Rust types in `crates/core/src/contract/component/`.
@@ -302,16 +312,18 @@ zero flag mask or skin. So:
   not "unchanged". The game sends unchanged values again in every packet. This includes the
   `BasePlayer` identity values (held item, clan, team, player flags), the inventory, the
   metabolism, and the model state. A present but empty sub-message clears its component.
+- `emote` is never cleared by an Entities packet, which names only a loop that goes on. The start RPC (`149`) writes
+  it, and the cancel RPC clears it.
 - `transform` is never cleared by an Entities packet. Position packets (`150`) and player ticks
   (`155`) own the current position and can change it between Entities packets.
 - Other packets write state on their own. A position packet writes `transform`, and `parent`
   when it has one. A tick writes `transform`, `modelState`, and `parent`. The inventory RPC
-  (`149`) writes `inventory`. Flags (`163`) and sync (`168`) packets write `flags.event` and
-  `sync.event` events, not components. Their absence from an Entities packet does not mean
-  "unchanged".
-- A tick is a full model state: a value that it leaves out is the default, and it replaces the
-  known model state. Lists such as IO slots, mount points, and horse modifiers are always
-  replaced as a whole.
+  (`149`) writes `inventory`, and the model state RPC (`149`) writes `modelState`. Flags (`163`) and
+  sync (`168`) packets write `flags.event` and `sync.event` events, not components.
+  Their absence from an Entities packet does not mean "unchanged".
+- A tick or a model state RPC is a full model state: a value that it leaves out is the default, and it
+  replaces the known model state. Lists such as IO slots, mount points, and horse modifiers are
+  always replaced as a whole.
 
 A patch still uses `set` for a supplied component and `clear` for a removed one. A reader must
 apply `clear`. It must not treat a key that is missing from `set` as "unchanged".
@@ -320,6 +332,18 @@ apply `clear`. It must not treat a key that is missing from `set` as "unchanged"
 
 `player.steamId` is `null` while the identity is not known yet. A later packet can supply the
 Steam ID.
+
+`player.appearance` is the look of the character as the game packs it: `packed` (64-bit ID text),
+`extra` (unsigned 32-bit integer), and `cosmetics` (a list of unsigned 32-bit IDs). The key is absent
+when the recording has no such data. The bits are not decoded.
+
+`emote` is the last emote that a player began: `id` is the number of the gesture in the game files, and `startMs` the time
+of its start, or of the player's appearance during a loop that began before. It stays when an emote has ended by itself,
+because the recording does not say how long that takes. `rps` is present after a game of rock, paper, scissors: `tMs`,
+`hand` (0 rock, 1 paper, 2 scissors), and `outcome` (0 won, 1 lost, 2 draw).
+
+`environment` is on the one entity that holds the clock of the game: `dayMs` is the time of the day in milliseconds since
+midnight. The server sends it every 5 s. It sends no weather.
 
 Some components point to other entities. They hold the raw ID from the packet and a resolved
 entity key. A `null` link key, such as a `null` `baseVehicle.mountPoints[].index`, points to
@@ -392,7 +416,9 @@ The writer finds these moments from player flags and combat state, with the cons
 `PLAYER_CONNECTED_FLAG` and `COMBAT_STATE_DEAD`. The rows are a best guess; see
 [Known limits and approximations](#known-limits-and-approximations). When a player reconnects,
 or leaves the dead state, the writer forgets the earlier disconnect or death, so a later one is
-reported again.
+reported again. A combat component whose `state` is `null` also ends the dead state, because the
+game omits a zero. Older writers ignored it, so their logs miss most deaths after the first one of
+a player. The validation accepts a log of either rule, but not a mix.
 
 ## Terrain
 
@@ -405,6 +431,7 @@ shape and the colors are approximate.
 | `terrain/metadata.json` | One JSON object. Its `records` count is 1 |
 | `terrain/heights.bin` | A grid of little-endian float32 heights in metres. Rows go along Z and columns along X. DEFLATE in the ZIP |
 | `terrain/surface.png` | A color image of the map from above. STORED (not compressed) in the ZIP |
+| `terrain/ground.bin` | Optional. Finer heights, ground materials, biomes, water levels, and paths. `map-format.md`, section "Ground part", describes the bytes. DEFLATE in the ZIP |
 
 The fields of `terrain/metadata.json`:
 
@@ -424,9 +451,13 @@ The sample at row `r` and column `c` is at `origin + c * stepX + r * stepZ`, and
 the float32 at byte offset `(r * width + c) * 4` in `heights.bin`.
 
 - `terrain/metadata.json` is at most 16 MiB.
-- `terrain/heights.bin` and `terrain/surface.png` have a `records` count of 0.
+- `terrain/heights.bin`, `terrain/surface.png`, and `terrain/ground.bin` have a `records` count of 0.
 - `terrain/heights.bin` holds exactly `width * height` float32 values, and every value is finite.
 - `terrain/surface.png` is an 8-bit RGB or RGBA PNG with no interlacing.
+- `terrain/ground.bin` follows every rule of its section in `map-format.md`.
+
+An archive without `terrain/ground.bin` opens in every reader. A reader from before that file rejects
+an archive that has it, because it accepts only the files that it knows.
 
 ## The manifest
 
@@ -446,7 +477,7 @@ the float32 at byte offset `(r * width + c) * 4` in `heights.bin`.
 | `events` | array | The timeline index: one `TimelineEntry` per chunk |
 | `checkpoints` | array | The checkpoint index: one `Checkpoint` per checkpoint |
 | `aux` | object | `players` (an `ArchiveEntry`), and `chat`, `stats`, and `activity` (each an array of `TimelineEntry`) |
-| `terrain` | object or null | The key is required. An object holds `metadata`, `heights`, and `surface` (each an `ArchiveEntry`) |
+| `terrain` | object or null | The key is required. An object holds `metadata`, `heights`, `surface`, and optionally `ground` (each an `ArchiveEntry`). Without the file, `ground` is missing and not null |
 | `requiredAssets` | array | The models that the viewer needs: `prefabId`, `grade`, `skinId`, and `modelId` |
 | `coverage` | object | How complete the decode is. See below |
 | `decor` | array | Static map objects: `prefabId`, `position[3]`, `rotation[3]`, and `scale[3]` |
@@ -555,7 +586,7 @@ no LF.
 - for event, checkpoint, chat, stat, and activity files: the number of lines;
 - for `aux/players.json`: the number of players;
 - for `terrain/metadata.json`: 1;
-- for `terrain/heights.bin` and `terrain/surface.png`: 0.
+- for `terrain/heights.bin`, `terrain/surface.png`, and `terrain/ground.bin`: 0.
 
 ## Index rules
 
@@ -614,7 +645,7 @@ The writer gives the same bytes for the same input every time:
 - It sorts every file by path before it writes, `manifest.json` included.
 - It closes a timeline chunk at a fixed size and time limit.
 - It uses DEFLATE level 1 for every JSON and JSONL file (including `manifest.json`,
-  `aux/players.json`, and `terrain/metadata.json`) and for `terrain/heights.bin`. It STORES
+  `aux/players.json`, and `terrain/metadata.json`), for `terrain/heights.bin`, and for `terrain/ground.bin`. It STORES
   `terrain/surface.png`, because a PNG is already compressed.
 - It builds the manifest index after all chunks are closed.
 
@@ -673,6 +704,12 @@ These limits come from `crates/core/src/limits.rs`. The viewer has the same valu
 | `MAX_SAFE_INTEGER` | 9,007,199,254,740,991 | Sequence numbers, record numbers, and other counters |
 | `MAX_TERRAIN_SURFACE` | 8,192 | Width and height of `terrain/surface.png` |
 | `MAX_TERRAIN_HEIGHT_SIDE` | 4,096 | Width and height of the height grid. The minimum is 2 |
+| `MAX_GROUND_HEIGHT_SIDE` | 2,049 | Side of the heights in `terrain/ground.bin` |
+| `MAX_GROUND_SPLAT_SIDE` | 2,048 | Side of its splat weights |
+| `MAX_GROUND_BIOME_SIDE` | 512 | Side of its biome weights |
+| `MAX_GROUND_WATER_SIDE` | 1,025 | Side of its water levels |
+| `MAX_GROUND_PATHS` | 4,096 | Its paths |
+| `MAX_GROUND_NODES` | 200,000 | Nodes of all its paths together |
 | `MAX_ENTRY_PATH_BYTES` | 128 | One path in the archive |
 
 The ZIP64 limits live in `crates/core/src/replay/zip.rs`: a size or offset reaches the limit at
@@ -687,7 +724,7 @@ The limits for the input `.dem` file are in `dem-format.md`, section "Records".
 The format above comes from the parser's own contract. The values that the parser takes from
 the game are reverse-engineered and are not checked against a game source:
 
-- The entity and message field numbers, the RPC method IDs, packet types 159 and 160, and the
+- The entity and message field numbers, the RPC argument layouts, packet types 159 and 160, and the
   `schemaRevision` value.
 - The activity constants `PLAYER_CONNECTED_FLAG` and `COMBAT_STATE_DEAD`. The activity rows are
   a best guess.

@@ -1,17 +1,34 @@
+import { Vector3 } from 'three';
 import type { ReplayUI } from './state/replayUi.ts';
 import type { ReplayScene } from './scene/replayScene.ts';
 import type { ViewerController } from './state/controller.ts';
-import { targetOwnsKey } from './state/shortcuts.ts';
+import type { ReplaySound } from './audio/replaySound.ts';
+import { isDemoFile } from './replay/demoFile.ts';
+import { Jumps } from './state/jump.ts';
+import { inAppWindow } from './state/host.ts';
+import { pictureName } from './state/pictureFile.ts';
+import { getSnapshot } from './state/store.ts';
+import { DemoTime } from './state/timeControls.ts';
+import { createDownloadHost } from './utils.ts';
 
-// Event wiring between the DOM controls, the controller, and the scene. DOM
-// listeners are tied to an AbortSignal, so one abort removes all of them. The
-// remaining bindings assign callbacks on the facade, which teardown discards.
+// Event wiring between the page, the controller, and the scene. DOM listeners
+// are tied to an AbortSignal, so one abort removes all of them. The remaining
+// bindings assign callbacks on the facade, which teardown discards.
 
 export function bindUi(ui: ReplayUI, controller: ViewerController, scene: ReplayScene, signal: AbortSignal): void {
+  let newest: File | null = null;
+  /** A wrong file does not close the open demo. */
+  const open = async (file: File): Promise<void> => {
+    newest = file;
+    const keeps = getSnapshot().manifest !== null && !await isDemoFile(file);
+    if (newest !== file) return;
+    if (keeps) ui.say(`${file.name} is not a demo.`, 'error');
+    else controller.openFile(file);
+  };
   ui.file.addEventListener('change', () => {
     const file = ui.file.files?.[0];
     if (!file) return;
-    controller.openFile(file);
+    void open(file);
     ui.file.value = '';
   }, { signal });
   // A dropped file opens like a picked one; the page must not navigate to it.
@@ -22,125 +39,61 @@ export function bindUi(ui: ReplayUI, controller: ViewerController, scene: Replay
     const file = event.dataTransfer?.files[0];
     if (!file) return;
     event.preventDefault();
-    controller.openFile(file);
+    void open(file);
   }, { signal });
-  ui.onOpenFile = file => controller.openFile(file);
-  ui.onSeekTo = target => controller.seek(target);
-  ui.onCameraPosition = position => scene.controls.setPosition(position);
-  ui.onFollowToggle = enabled => controller.onFollowToggle(enabled);
+  ui.onOpenFile = file => { void open(file); };
+  bindTime(ui, controller, scene);
   ui.onSelect = entity => controller.onSelect(entity);
+  // The reader types the position of the game. The renderer turns X around.
+  ui.onCameraPosition = ([x, y, z]) => ui.jump({ pose: { position: [-x, y, z] } });
+  ui.explosions = () => scene.explosions;
+  ui.overlook = point => scene.controls.overlook(point);
   ui.onExport = () => controller.log.exportChat();
   ui.onActivityExport = () => controller.log.exportActivity();
 }
 
-export function bindPlayback(ui: ReplayUI, controller: ViewerController, signal: AbortSignal): void {
-  ui.play.addEventListener('click', () => controller.togglePlay(), { signal });
-  ui.speed.addEventListener('change', () => controller.onSpeedChange(Number(ui.speed.value)), { signal });
+/** The time of the demo, and the jumps with their way back. */
+function bindTime(ui: ReplayUI, controller: ViewerController, { controls }: ReplayScene): void {
+  const jumps = new Jumps(ui, {
+    seek: (tMs, then) => controller.seek(tMs, then),
+    cursorMs: () => controller.cursorMs,
+    pose: () => ({ position: controls.position, direction: controls.camera.getWorldDirection(new Vector3()).toArray() }),
+    setPose: ({ position, direction }) => {
+      controls.setPosition(position);
+      if (direction) controls.camera.lookAt(position[0] + direction[0], position[1] + direction[1], position[2] + direction[2]);
+    },
+    now: () => performance.now(),
+  });
+  ui.time = new DemoTime(controller, jumps, text => ui.say(text));
+  ui.jump = target => jumps.go(target);
+  ui.back = () => jumps.back();
+  ui.keepCamera = () => jumps.keepCamera();
+  ui.onStart = recorderId => {
+    jumps.clear();
+    ui.camera.start(recorderId);
+  };
 }
 
-export function bindViewToggles(ui: ReplayUI, scene: ReplayScene): void {
-  ui.onViewChange = (view, playerLabels) => scene.applyViewToggles(view, playerLabels);
+/** A saved picture is a download, in the browser as in the app window. */
+export function bindPicture(ui: ReplayUI, scene: ReplayScene): void {
+  const files = createDownloadHost();
+  ui.savePicture = () => {
+    const { fileName, currentMs, settings } = getSnapshot();
+    void scene.savedPicture().then(picture => {
+      if (!picture) { ui.say('The picture could not be saved.', 'error'); return; }
+      files.download(pictureName(fileName, currentMs, settings.seconds), picture);
+      // The app window says it by itself, once the file is there.
+      if (!inAppWindow()) ui.say('Picture saved.');
+    });
+  };
 }
 
-export function bindCamera(ui: ReplayUI, scene: ReplayScene, signal: AbortSignal): void {
-  // Range slider and number box mirror each other. The box is only rewritten on
-  // change/blur, so a partially typed value is not clamped mid-entry.
-  const bind = (slider: HTMLInputElement, numberBox: HTMLInputElement, apply: (value: number) => void): void => {
-    const low = Number(slider.min), high = Number(slider.max);
-    const clamp = (value: number): number => Math.min(Math.max(Math.round(value), low), high);
-    const commit = (value: number, syncBox: boolean): void => {
-      const clamped = clamp(value);
-      slider.value = String(clamped);
-      if (syncBox) numberBox.value = String(clamped);
-      apply(clamped);
-    };
-    slider.addEventListener('input', () => commit(slider.valueAsNumber, true), { signal });
-    numberBox.addEventListener('input', () => {
-      if (Number.isFinite(numberBox.valueAsNumber)) commit(numberBox.valueAsNumber, false);
-    }, { signal });
-    numberBox.addEventListener('change', () => {
-      const value = numberBox.valueAsNumber;
-      if (Number.isFinite(value)) commit(value, true);
-      else numberBox.value = String(slider.valueAsNumber);
-    }, { signal });
-  };
-  bind(ui.cameraSpeed, ui.cameraSpeedValue, value => { scene.controls.speed = value; });
-  bind(ui.cameraFov, ui.cameraFovValue, value => { scene.controls.fov = value; });
+/** Browsers start sound only after a click or a key. */
+export function bindSound(sound: ReplaySound, signal: AbortSignal): void {
+  for (const event of ['pointerup', 'keydown'] as const) window.addEventListener(event, () => sound.wake(), { signal, capture: true });
 }
 
-export function bindLabelDistances(ui: ReplayUI, scene: ReplayScene, signal: AbortSignal): void {
-  // Keep sliders and editable values in sync with the scene's limits. The
-  // label band must cover the full band: the edited control wins, and the other
-  // band moves with it, so the scene never clamps the value silently.
-  const commit = (full: number, label: number, changed: 'full' | 'label'): void => {
-    const nextFull = changed === 'label' ? Math.min(full, label) : full;
-    const nextLabel = changed === 'full' ? Math.max(label, full) : label;
-    scene.setPlayerLabelDistances(nextFull, nextLabel);
-    ui.fullLabelDistance.value = String(scene.labelDistances.full);
-    ui.labelDistance.value = String(scene.labelDistances.max);
-    ui.refreshLabelDistances();
-  };
-  ui.fullLabelDistance.addEventListener('input', () => commit(ui.fullLabelDistance.valueAsNumber, ui.labelDistance.valueAsNumber, 'full'), { signal });
-  ui.labelDistance.addEventListener('input', () => commit(ui.fullLabelDistance.valueAsNumber, ui.labelDistance.valueAsNumber, 'label'), { signal });
-  // Commit on Enter or blur; Escape restores the current distance before blur.
-  const bindValue = (box: HTMLInputElement, other: HTMLInputElement, isFull: boolean): void => {
-    const commitDistance = (): void => commit(
-      isFull ? box.valueAsNumber : other.valueAsNumber,
-      isFull ? other.valueAsNumber : box.valueAsNumber,
-      isFull ? 'full' : 'label',
-    );
-    box.addEventListener('keydown', (event: KeyboardEvent) => {
-      if (event.key === 'Escape') ui.refreshLabelDistances();
-      if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); box.blur(); }
-    }, { signal });
-    box.addEventListener('blur', commitDistance, { signal });
-  };
-  bindValue(ui.fullLabelDistanceValue, ui.labelDistance, true);
-  bindValue(ui.labelDistanceValue, ui.fullLabelDistance, false);
-}
-
-export function bindDecorDistance(ui: ReplayUI, scene: ReplayScene, signal: AbortSignal): void {
-  // Slider and editable value mirror each other through the scene's limits.
-  const commit = (value: number): void => {
-    scene.setDecorDistance(value);
-    ui.decorDistance.value = String(scene.decorRenderDistance);
-    ui.refreshDecorDistance();
-  };
-  ui.decorDistance.addEventListener('input', () => commit(ui.decorDistance.valueAsNumber), { signal });
-  // Enter commits the typed value; Escape restores it. Both leave the field, and
-  // the blur commit applies the final value.
-  ui.decorDistanceValue.addEventListener('blur', () => commit(ui.decorDistanceValue.valueAsNumber), { signal });
-  ui.decorDistanceValue.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key === 'Escape') ui.refreshDecorDistance();
-    if (event.key === 'Enter' || event.key === 'Escape') {
-      event.preventDefault();
-      ui.decorDistanceValue.blur();
-    }
-  }, { signal });
-}
-
-export function bindGlobal(ui: ReplayUI, controller: ViewerController, scene: ReplayScene, signal: AbortSignal, dispose: () => void): void {
-  // Scene click on a player label selects the player; camera drags ignored.
-  let labelDownX = 0, labelDownY = 0, labelMoved = false;
-  const onCanvasPointerDown = (event: PointerEvent): void => {
-    labelDownX = event.clientX;
-    labelDownY = event.clientY;
-    labelMoved = false;
-  };
-  const onCanvasPointerMove = (event: PointerEvent): void => {
-    if (Math.hypot(event.clientX - labelDownX, event.clientY - labelDownY) > 4) labelMoved = true;
-  };
-  const onCanvasClick = (event: MouseEvent): void => {
-    if (labelMoved) return;
-    const entity = scene.pickLabel(event.clientX, event.clientY);
-    if (entity) ui.selectEntity(entity);
-  };
-  ui.canvas.addEventListener('pointerdown', onCanvasPointerDown, { signal });
-  ui.canvas.addEventListener('pointermove', onCanvasPointerMove, { signal });
-  ui.canvas.addEventListener('click', onCanvasClick, { signal });
-  window.addEventListener('keydown', (event) => {
-    controller.handleShortcutKey(event, targetOwnsKey(event.target, event.code));
-  }, { signal });
+export function bindPage(controller: ViewerController, signal: AbortSignal, dispose: () => void): void {
   document.addEventListener('visibilitychange', () => controller.onVisibility(document.hidden), { signal });
   window.addEventListener('pagehide', dispose, { signal });
 }

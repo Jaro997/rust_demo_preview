@@ -1,12 +1,15 @@
 import { ReplayArchive } from './archive.ts';
 import { readEarlyBases } from './earlyBases.ts';
+import { groundBuffers } from './ground.ts';
+import { withGround } from './groundFromSurface.ts';
 import { LiveArchive } from './liveArchive.ts';
 import { LookCollector } from './looks.ts';
-import { RowMirror } from './rowMirror.ts';
+import { ReplyLists } from './listMirror.ts';
+import { RowMirror, type RowPatch } from './rowMirror.ts';
 import { isLiveInput, type LiveDemoRef, type ReplaySource } from './source.ts';
 import { ReplayEngine } from './engine.ts';
 import type {
-  AdvanceDelta, ChatEvent, EngineTiming, EntityState, ReplyTiming, Snapshot, TimelineEntryIndex, WorkerReply, WorkerRequest,
+  ActivityEvent, AdvanceDelta, ChatEvent, EngineTiming, EntityState, ReplyTiming, Snapshot, TerrainData, TimelineEntryIndex, WorkerReply, WorkerRequest,
 } from './types.ts';
 
 type WorkerHost = { onmessage: ((event: MessageEvent<WorkerRequest>) => void) | null; postMessage: (data: WorkerReply, transfer?: Transferable[]) => void };
@@ -19,7 +22,7 @@ const ROWS_PER_MESSAGE = 2000;
 /** Longest wait of the early bases for the terrain of a live demo. */
 const TERRAIN_WAIT_MS = 1500;
 /** Requests that may queue for the engine. Control messages act at once. */
-type PendingRequest = Exclude<WorkerRequest, { type: 'close' } | { type: 'timing' } | { type: 'cancel' }>;
+type PendingRequest = Exclude<WorkerRequest, { type: 'close' } | { type: 'timing' }>;
 
 /** The archive surface the worker uses. */
 export type WorkerArchive = Pick<ReplaySource, 'manifest' | 'timingStats' | 'close' | 'terrain' | 'players' | 'events' | 'activity' | 'scan'> & Partial<Pick<ReplaySource, 'waitFor' | 'session' | 'listen' | 'looks' | 'terrainSettled'>>;
@@ -38,6 +41,11 @@ export interface WorkerDeps<A extends WorkerArchive> {
   openArchive(file: Blob | LiveDemoRef, signal: AbortSignal): Promise<A>;
   createEngine(archive: A): WorkerEngine;
   post(reply: WorkerReply, transfer?: Transferable[]): void;
+}
+
+/** Memory of a terrain, which moves to the page without a copy. */
+function terrainBuffers({ heights, surface, ground }: TerrainData): ArrayBuffer[] {
+  return [heights.buffer as ArrayBuffer, surface.buffer as ArrayBuffer, ...(ground ? groundBuffers(ground) : [])];
 }
 
 /** Message pump of the replay worker. The archive and engine factories are
@@ -120,13 +128,29 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
     opened.listen?.({
       terrain: terrain => {
         if (this.archive !== opened) return;
-        const transfer = terrain ? [terrain.heights.buffer, terrain.surface.buffer] as ArrayBuffer[] : [];
+        const transfer = terrain ? terrainBuffers(terrain) : [];
         this.deps.post({ type: 'terrain', terrain, decor: opened.manifest.decor }, transfer);
       },
       details: (manifest, players) => {
         if (this.archive === opened) this.deps.post({ type: 'details', manifest, players });
       },
+      activity: (rows, complete) => {
+        if (this.archive === opened) this.deps.post({ type: 'activity-rows', rows, complete });
+      },
     });
+  }
+
+  /** Report every player event of a finished replay. A live demo reports its own. */
+  private async activityRows(opened: A): Promise<void> {
+    if (opened.listen) return;
+    const rows: ActivityEvent[] = [];
+    try {
+      for (const entry of opened.manifest.aux.activity) rows.push(...await opened.activity(entry));
+    } catch (error) {
+      // Playback reads the same entries and reports what is wrong with them.
+      if (this.archive === opened) console.warn('player events are not complete', error);
+    }
+    if (this.archive === opened && !this.closed) this.deps.post({ type: 'activity-rows', rows, complete: true });
   }
 
   /** Report the parts of a base that stood before the recording. */
@@ -146,7 +170,7 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
 
   /** Send all but the last rows of a state ahead of its reply, and return the
    * last ones. The reply must follow at once. */
-  private lastRows(rows: EntityState[]): EntityState[] {
+  private lastRows<T extends EntityState | RowPatch>(rows: T[]): T[] {
     let start = 0;
     for (; rows.length - start > ROWS_PER_MESSAGE; start += ROWS_PER_MESSAGE) this.deps.post({ type: 'rows', rows: rows.slice(start, start + ROWS_PER_MESSAGE) });
     return start === 0 ? rows : rows.slice(start);
@@ -154,6 +178,8 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
 
   /** Rows that the client holds. Every posted state updates it. */
   private readonly sent = new RowMirror();
+  /** The lists of the last posted state. */
+  private readonly lists = new ReplyLists();
 
   private async pump(): Promise<void> {
     if (this.running) return;
@@ -176,16 +202,18 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
             const opened = await this.deps.openArchive(request.file, controller.signal);
             this.archive = opened;
             opened.looks = new LookCollector(looks => { if (this.archive === opened) this.deps.post({ type: 'looks', looks }); });
-            const terrain = await opened.terrain(controller.signal);
+            const terrain = await withGround(await opened.terrain(controller.signal));
             const players = await opened.players(controller.signal);
             this.engine = this.deps.createEngine(opened);
             this.engine.enableTiming(this.timingEnabled);
             const snapshot = await this.engine.seek(0, controller.signal);
             controller.signal.throwIfAborted();
-            const transfer = terrain ? [terrain.heights.buffer, terrain.surface.buffer] as ArrayBuffer[] : [];
+            const transfer = terrain ? terrainBuffers(terrain) : [];
             this.sent.reset(snapshot.entities);
+            this.lists.reset(snapshot);
             this.deps.post({ type: 'ready', generation: request.generation, manifest: opened.manifest, terrain, snapshot: { ...snapshot, entities: this.lastRows(snapshot.entities) }, players, ...(opened.session === undefined ? {} : { session: opened.session }) }, transfer);
             this.listen(opened);
+            void this.activityRows(opened);
             void this.earlyBases(opened);
           } else {
             if (!this.engine) throw new Error('Open a replay before seeking');
@@ -193,12 +221,13 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
             if (request.type === 'advance' && forward) {
               const delta = await this.engine.advance(request.tMs, controller.signal, request.speed);
               controller.signal.throwIfAborted();
+              const changed = this.sent.pack(delta.changed);
               this.sent.apply(delta);
-              this.deps.post({ type: 'advance', generation: request.generation, delta: { ...delta, changed: this.lastRows(delta.changed) }, timing: this.takeReplyTiming() });
+              this.deps.post({ type: 'advance', generation: request.generation, delta: { ...this.lists.pack(delta), changed: this.lastRows(changed) }, timing: this.takeReplyTiming() });
             } else {
               const snapshot = await this.engine.seek(request.tMs, controller.signal);
               controller.signal.throwIfAborted();
-              const delta = this.sent.changeTo(snapshot);
+              const delta = this.lists.pack(this.sent.changeTo(snapshot));
               this.deps.post({ type: 'snapshot', generation: request.generation, delta: { ...delta, changed: this.lastRows(delta.changed) }, timing: this.takeReplyTiming() });
             }
           }
@@ -230,11 +259,6 @@ export class WorkerCore<A extends WorkerArchive = ReplaySource> {
     if (request.type === 'timing') {
       this.timingEnabled = request.enabled;
       this.engine?.enableTiming(this.timingEnabled);
-      return;
-    }
-    if (request.type === 'cancel') {
-      this.active?.abort();
-      this.pending = undefined;
       return;
     }
     if (this.closed) return;

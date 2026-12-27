@@ -9,7 +9,7 @@ use crate::store::Guid;
 /// Deepest object hierarchy that is followed.
 const MAX_DEPTH: usize = 256;
 /// Unity's `ShadowCastingMode.ShadowsOnly`.
-const SHADOWS_ONLY: f64 = 3.0;
+pub(crate) const SHADOWS_ONLY: f64 = 3.0;
 
 /// Renderers that game code switches on only while something happens: the discs
 /// that stand in for a spinning rotor, and the plane that marks where snow falls.
@@ -17,6 +17,17 @@ const SHADOWS_ONLY: f64 = 3.0;
 fn shown_only_in_motion(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("rotor_blur") || name.contains("propellors_spin") || name == "snow_area"
+}
+
+/// Cable ends that hang from a wooden power pole. The game takes them off some poles
+/// by chance and strings wires between the poles, which the viewer does not draw.
+/// Without the wires the ends look like a mistake.
+const LOOSE_CABLES: &str = "powerline_pole_snapped_cables";
+
+/// Groups of objects that a monument has only during an event, such as the snow
+/// piles and lights at the outpost at Christmas. A recording may be of any season.
+fn seasonal(name: &str) -> bool {
+    name.ends_with("_Event_Xmas")
 }
 
 /// Position and rotation of the moving parts of an armoured ladder hatch that is
@@ -44,6 +55,19 @@ pub(crate) struct Renderer {
     pub(crate) transform: Matrix,
     /// Bone transforms of a rigged mesh, in the same frame.
     pub(crate) bones: Vec<Matrix>,
+    /// Game objects that move it: its own, or one for each bone.
+    pub(crate) movers: Vec<usize>,
+    /// For each bone of a rigged mesh, whether the triangles count that it moves most.
+    pub(crate) only: Option<Vec<bool>>,
+}
+
+/// How a prefab differs from what its file says.
+#[derive(Default)]
+pub(crate) struct Changes {
+    /// Local position and rotation of game objects.
+    pub(crate) moved: HashMap<usize, ([f64; 3], [f64; 4])>,
+    /// Game objects that are switched on or off.
+    pub(crate) switched: HashMap<usize, bool>,
 }
 
 /// Detail levels by renderer, and meshes that a detail switcher holds instead of
@@ -100,7 +124,8 @@ impl Levels {
     }
 }
 
-fn name<'g>(graph: &'g Graph<'_>, object: usize) -> &'g str {
+/// Name of a game object.
+pub(crate) fn name<'g>(graph: &'g Graph<'_>, object: usize) -> &'g str {
     match graph.field(object, "m_Name") {
         Value::Text(index) => graph.text(index),
         _ => "",
@@ -108,14 +133,48 @@ fn name<'g>(graph: &'g Graph<'_>, object: usize) -> &'g str {
 }
 
 /// Placement of game objects, computed on demand.
-struct Placement<'g, 'a> {
+pub(crate) struct Placement<'g, 'a> {
     graph: &'g Graph<'a>,
     /// Transform and "active in the hierarchy" by game object.
     known: HashMap<usize, (Matrix, bool)>,
+    changes: Changes,
 }
 
-impl Placement<'_, '_> {
-    fn of(&mut self, object: usize) -> (Matrix, bool) {
+impl<'g, 'a> Placement<'g, 'a> {
+    pub(crate) fn new(graph: &'g Graph<'a>) -> Self {
+        Self::changed(graph, Changes::default())
+    }
+
+    pub(crate) fn changed(graph: &'g Graph<'a>, changes: Changes) -> Self {
+        Self {
+            graph,
+            known: HashMap::new(),
+            changes,
+        }
+    }
+
+    /// Local position and rotation of a game object.
+    pub(crate) fn local(&self, object: usize) -> ([f64; 3], [f64; 4]) {
+        if let Some(moved) = self.changes.moved.get(&object) {
+            return *moved;
+        }
+        let graph = self.graph;
+        closed_hatch(name(graph, object)).unwrap_or_else(|| {
+            let unturned = [0.0, 0.0, 0.0, 1.0];
+            let transform = graph
+                .component(object, "Transform")
+                .or_else(|| graph.component(object, "RectTransform"));
+            transform.map_or(([0.0; 3], unturned), |own| {
+                (
+                    graph.vector(graph.field(own, "m_LocalPosition"), [0.0; 3]),
+                    graph.vector(graph.field(own, "m_LocalRotation"), unturned),
+                )
+            })
+        })
+    }
+
+    /// Transform into the frame of the prefab, and "active in the hierarchy".
+    pub(crate) fn of(&mut self, object: usize) -> (Matrix, bool) {
         let mut chain = vec![object];
         let mut placed = (IDENTITY, true);
         while let Some(&last) = chain.last() {
@@ -141,25 +200,21 @@ impl Placement<'_, '_> {
         let transform = graph
             .component(object, "Transform")
             .or_else(|| graph.component(object, "RectTransform"));
-        let read = |key, default: [f64; 3]| {
-            transform.map_or(default, |t| graph.vector(graph.field(t, key), default))
-        };
-        let scale = read("m_LocalScale", [1.0; 3]);
+        let scale = transform.map_or([1.0; 3], |own| {
+            graph.vector(graph.field(own, "m_LocalScale"), [1.0; 3])
+        });
         if graph.parent(object).is_none() {
             // The game replaces the position and rotation of a prefab's root
             // with those of the entity, and shows the root always.
             return (compose([0.0; 3], [0.0, 0.0, 0.0, 1.0], scale), true);
         }
-        let unturned = [0.0, 0.0, 0.0, 1.0];
-        let rotation = transform.map_or(unturned, |t| {
-            graph.vector(graph.field(t, "m_LocalRotation"), unturned)
-        });
-        let (position, rotation) = closed_hatch(name(graph, object))
-            .unwrap_or_else(|| (read("m_LocalPosition", [0.0; 3]), rotation));
+        let (position, rotation) = self.local(object);
         let local = compose(position, rotation, scale);
+        let on = self.changes.switched.get(&object).copied();
+        let on = on.unwrap_or_else(|| graph.switch(object, "m_IsActive"));
         (
             multiply(&parent.0, &local),
-            parent.1 && graph.switch(object, "m_IsActive"),
+            parent.1 && on && !seasonal(name(graph, object)),
         )
     }
 }
@@ -167,11 +222,13 @@ impl Placement<'_, '_> {
 /// Every mesh that is visible at the closest distance: active, enabled, on the
 /// first detail level, and not there for its shadow only.
 pub(crate) fn renderers(graph: &Graph<'_>) -> Vec<Renderer> {
+    changed_renderers(graph, Changes::default())
+}
+
+/// The same for a prefab with changes.
+pub(crate) fn changed_renderers(graph: &Graph<'_>, changes: Changes) -> Vec<Renderer> {
     let levels = Levels::read(graph);
-    let mut placement = Placement {
-        graph,
-        known: HashMap::new(),
-    };
+    let mut placement = Placement::changed(graph, changes);
     let mut found = Vec::new();
     for object in 0..graph.len() {
         let rigged = match graph.class(object) {
@@ -190,7 +247,7 @@ pub(crate) fn renderers(graph: &Graph<'_>) -> Vec<Renderer> {
             continue;
         }
         let name = name(graph, owner);
-        if shown_only_in_motion(name) {
+        if shown_only_in_motion(name) || name.starts_with(LOOSE_CABLES) {
             continue;
         }
         let (transform, active) = placement.of(owner);
@@ -216,6 +273,7 @@ pub(crate) fn renderers(graph: &Graph<'_>) -> Vec<Renderer> {
             })
             .collect();
         let mut bones = Vec::new();
+        let mut movers = Vec::new();
         if rigged {
             for bone in graph.list(graph.field(object, "m_Bones")) {
                 let bone = match bone {
@@ -223,7 +281,11 @@ pub(crate) fn renderers(graph: &Graph<'_>) -> Vec<Renderer> {
                     _ => None,
                 };
                 bones.push(bone.map_or(transform, |bone| placement.of(bone).0));
+                movers.push(bone.unwrap_or(owner));
             }
+        }
+        if movers.is_empty() {
+            movers.push(owner);
         }
         found.push(Renderer {
             name: name.to_owned(),
@@ -235,6 +297,8 @@ pub(crate) fn renderers(graph: &Graph<'_>) -> Vec<Renderer> {
             },
             transform,
             bones,
+            movers,
+            only: None,
         });
     }
     found

@@ -3,9 +3,11 @@ import { test } from 'node:test';
 import { ReplayArchive } from '../../src/replay/archive.ts';
 import { ReplayEngine } from '../../src/replay/engine.ts';
 import { LiveArchive } from '../../src/replay/liveArchive.ts';
+import { unpackGround } from '../../src/replay/ground.ts';
 import { isLiveInput } from '../../src/replay/source.ts';
-import type { Manifest, PlayerCatalog, ReplayEvent, TerrainData } from '../../src/replay/types.ts';
+import type { ActivityEvent, Manifest, PlayerCatalog, ReplayEvent, TerrainData } from '../../src/replay/types.ts';
 import { archiveBlob, fixture } from './conformance.ts';
+import { groundSample } from './groundSample.ts';
 import { LiveServer, packRows, SESSION } from './liveServer.ts';
 
 const demo = { name: 'x.dem', demo: 'x.dem' };
@@ -99,6 +101,20 @@ test('a demo that breaks off stays playable up to its last event', async () => {
   await assert.rejects(LiveArchive.open(demo, undefined, empty.fetch), /not a demo/);
 });
 
+test('the listener gets every player event once, with those from before it', async () => {
+  const live = server();
+  const row = (seq: number): ActivityEvent => ({ seq, tMs: seq * 10, steamId: '76561190000000001', name: 'Ann', kind: 'died', clanId: null }) as unknown as ActivityEvent;
+  live.send(events(parts[0]), players(), { type: 'activity', rows: [row(1), row(2)] });
+  const source = await LiveArchive.open(demo, undefined, live.fetch);
+  const seen: number[][] = [], ends: boolean[] = [];
+  source.listen({ terrain: () => undefined, details: () => undefined, activity: (rows, complete) => { seen.push(rows.map(entry => entry.seq)); ends.push(complete); } });
+  live.send({ type: 'activity', rows: [row(3)] }, done);
+  await tick();
+  assert.deepEqual(seen.flat(), [1, 2, 3]);
+  assert.deepEqual([ends.at(-1), ends.filter(Boolean).length], [true, 1]);
+  await source.close();
+});
+
 test('terrain and details arrive after the first frame', async () => {
   const live = server();
   live.send(events(parts[0]), players());
@@ -106,7 +122,8 @@ test('terrain and details arrive after the first frame', async () => {
   assert.equal(await source.terrain(), null);
   assert.notEqual(source.manifest.terrain, null, 'a pending map is not a missing map');
   const terrains: Array<TerrainData | null> = [], details: Array<[Manifest, PlayerCatalog]> = [];
-  source.listen({ terrain: data => terrains.push(data), details: (manifest, catalog) => details.push([manifest, catalog]) });
+  const nothing = (): void => { /* not part of this case */ };
+  source.listen({ terrain: data => terrains.push(data), details: (manifest, catalog) => details.push([manifest, catalog]), activity: nothing });
   let settled = false;
   const wait = source.terrainSettled(3000).then(() => { settled = true; });
   await tick();
@@ -114,9 +131,11 @@ test('terrain and details arrive after the first frame', async () => {
   live.bodies.set('terrain/metadata', JSON.stringify({ width: 2, height: 1 }));
   live.bodies.set('terrain/heights', new Uint8Array(new Float32Array([1.5, -2]).buffer));
   live.bodies.set('terrain/surface', new Uint8Array(6));
+  live.bodies.set('terrain/ground', groundSample());
   live.send({ type: 'terrain', present: true, decor: [], warnings: ['approximate'] });
   await tick();
   assert.deepEqual([...terrains[0]!.heights], [1.5, -2]);
+  assert.deepEqual(terrains[0]!.ground, unpackGround(groundSample()));
   await wait;
   assert.deepEqual(details.at(-1)![0].coverage.warnings, ['approximate']);
   live.send(done);
@@ -130,11 +149,26 @@ test('terrain and details arrive after the first frame', async () => {
   await without.terrainSettled(0);
   const seen: Array<TerrainData | null> = [];
   await without.waitFor(31_000);
-  without.listen({ terrain: data => seen.push(data), details: () => { /* not part of this case */ } });
+  without.listen({ terrain: data => seen.push(data), details: nothing, activity: nothing });
   await tick();
   assert.deepEqual(seen, [null]);
   assert.equal(without.manifest.terrain, null);
   await without.close();
+});
+
+test('a launcher from before the ground part still shows the terrain', async t => {
+  t.mock.method(console, 'warn', () => undefined);
+  const live = server();
+  live.bodies.set('terrain/metadata', JSON.stringify({ width: 2, height: 1 }));
+  live.bodies.set('terrain/heights', new Uint8Array(new Float32Array([1.5, -2]).buffer));
+  live.bodies.set('terrain/surface', new Uint8Array(6));
+  live.send(events(parts[0]), players(), { type: 'terrain', present: true, decor: [], warnings: [] }, done);
+  const source = await LiveArchive.open(demo, undefined, live.fetch);
+  await source.waitFor(31_000);
+  const terrain = await source.terrain();
+  assert.deepEqual([...terrain!.heights], [1.5, -2]);
+  assert.equal(terrain!.ground, null);
+  await source.close();
 });
 
 test('an open failure names the cause', async () => {

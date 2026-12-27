@@ -274,6 +274,7 @@ mod tests {
         parts.player = Some(Box::new(PlayerComponent {
             steam_id: Req(Some(SteamId(7))),
             name: Req(Some("Rec".to_owned())),
+            appearance: None,
         }));
     }
 

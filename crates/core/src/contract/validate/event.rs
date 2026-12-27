@@ -33,6 +33,7 @@ pub(super) fn sweep_event(event: &Event) -> Result<(), ContractError> {
             }
             Ok(())
         }
+        Event::Signal(body) => sweep_opt_str(&body.text, "event.text"),
         Event::Voice(body) => sweep_opt_str(&body.file, "event.file"),
     }
 }
@@ -207,6 +208,7 @@ pub(crate) fn validate_event_fields(event: &Event, duration_ms: u64) -> Result<(
         | Event::Convar(_)
         | Event::Flags(_)
         | Event::Sync(_)
+        | Event::Signal(_)
         | Event::Group(_)
         | Event::Token(_)
         | Event::Voice(_) => {}

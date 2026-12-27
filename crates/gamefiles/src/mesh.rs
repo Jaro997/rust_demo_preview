@@ -27,6 +27,7 @@ pub(crate) enum Semantic {
     Color,
     Uv0,
     Uv1,
+    Uv2,
     Weights,
     Bones,
 }
@@ -39,6 +40,7 @@ impl Semantic {
             3 => Self::Color,
             4 => Self::Uv0,
             5 => Self::Uv1,
+            6 => Self::Uv2,
             12 => Self::Weights,
             13 => Self::Bones,
             _ => return None,
@@ -56,6 +58,10 @@ pub(crate) struct Header {
     pub(crate) generated: bool,
     /// Detail level: 0 is the original.
     pub(crate) level: u8,
+    /// Middle of the box around the mesh.
+    pub(crate) center: [f32; 3],
+    /// Half the size of that box.
+    pub(crate) extent: [f32; 3],
 }
 
 impl Header {
@@ -79,6 +85,8 @@ impl Header {
                     NO_LEVEL => 0,
                     level => level,
                 },
+                center: floats(data, 0x50)?,
+                extent: floats(data, 0x5c)?,
             })
         };
         let header = fields().ok_or(GameFilesError::Damaged("a mesh header"))?;

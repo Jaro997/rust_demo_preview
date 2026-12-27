@@ -273,6 +273,23 @@ fn a_broken_record_keeps_the_part_before_it() {
 }
 
 #[test]
+fn a_live_session_serves_the_ground_part() {
+    use crate::terrain::{PreparedMap, ground_sample};
+
+    let live = LiveReplay::start(demo(1_000), |_, _| {
+        Ok(Some(Arc::new(PreparedMap {
+            terrain: Arc::new(crate::replay::export::test_helpers::synthetic_terrain()),
+            decor: Arc::from([]),
+        })))
+    })
+    .expect("session");
+    let updates = follow(&live);
+    assert_eq!(of_type(&updates, "terrain")[0]["present"], true);
+    let ground = live.terrain(LiveTerrainPart::Ground).expect("a part");
+    assert_eq!(ground[..], ground_sample());
+}
+
+#[test]
 fn a_failed_terrain_load_is_only_a_warning() {
     for reason in ["no map file", "panic"] {
         let live = LiveReplay::start(demo(1_000), move |_, _| {

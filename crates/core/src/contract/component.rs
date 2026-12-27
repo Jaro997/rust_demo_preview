@@ -10,14 +10,14 @@ mod vehicle;
 mod weapon;
 
 pub(crate) use entity::{
-    BuildingComponent, FlagsComponent, IoComponent, LockComponent, NetworkComponent,
-    ParentComponent, ResourceComponent, SkinComponent, TransformComponent,
+    BuildingComponent, EnvironmentComponent, FlagsComponent, IoComponent, LockComponent,
+    NetworkComponent, ParentComponent, ResourceComponent, SkinComponent, TransformComponent,
 };
 pub(crate) use entity::{PositionSource, RotationSource, TransformSpace};
 pub(crate) use player::{
-    AffiliationComponent, CombatComponent, EquipmentComponent, HeldItemComponent,
-    InventoryComponent, MetabolismComponent, MiscComponent, ModelStateComponent, PlayerComponent,
-    ProgressionComponent,
+    AffiliationComponent, CombatComponent, EmoteComponent, EquipmentComponent, HeldItemComponent,
+    InventoryComponent, MetabolismComponent, MiscComponent, ModelStateComponent, PlayerAppearance,
+    PlayerComponent, ProgressionComponent, RpsResult,
 };
 pub(crate) use shared::{Container, IoSlot, Item, Magazine, Modifier, MountPoint};
 pub(crate) use siege::{
@@ -482,6 +482,8 @@ macro_rules! component_list {
             base_melee: BaseMelee : "baseMelee" => BaseMeleeComponent, BaseMeleeComponent, whole;
             timed_explosive: TimedExplosive : "timedExplosive" => Box<TimedExplosiveComponent>, Box<TimedExplosiveComponent>, whole;
             base_mountable: BaseMountable : "baseMountable" => Box<BaseMountableComponent>, Box<BaseMountableComponent>, whole;
+            emote: Emote : "emote" => EmoteComponent, EmoteComponent, whole;
+            environment: Environment : "environment" => EnvironmentComponent, EnvironmentComponent, whole;
         }
     };
 }

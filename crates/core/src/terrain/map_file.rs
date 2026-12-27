@@ -1,4 +1,4 @@
-//! `.map` body decode: layer bytes and prefab placements.
+//! `.map` body decode: layer bytes, prefab placements, and paths.
 //!
 //! The file layout is a fixed header, then chained LZ4 blocks that inflate to
 //! one protobuf world message. See `docs/map-format.md` for the accepted subset.
@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
+use super::map_path::MapPaths;
 use crate::contract::F32;
 use crate::limits::{
     MAX_MAP_BLOCK_BYTES, MAX_MAP_BYTES, MAX_MAP_DECODED_BYTES, MAX_MAP_PREFAB_ENTRIES,
@@ -176,6 +177,8 @@ pub(crate) struct MapData {
     pub(crate) layers: Layers,
     /// Prefab placements.
     pub(crate) placements: Vec<PrefabPlacement>,
+    /// Roads, rails, rivers, and power lines.
+    pub(crate) paths: MapPaths,
 }
 
 /// Map a decoded layer name to the known name, or `None` for other layer names.
@@ -428,13 +431,14 @@ pub(super) fn read_placement(world: &mut WireReader<'_>) -> Result<PrefabPlaceme
     }
 }
 
-/// Decode world size, terrain layers, and prefab placements in one pass.
+/// Decode world size, terrain layers, prefab placements, and paths in one pass.
 pub(crate) fn decode_map(path: &Path) -> Result<MapData, MapError> {
     let body = read_map_body(path)?;
     let mut world = WireReader::new(&body).with_max_work(WORLD_WORK_BUDGET);
     let mut size: Option<u32> = None;
     let mut layers = Layers::default();
     let mut placements: Vec<PrefabPlacement> = Vec::new();
+    let mut paths = MapPaths::default();
     loop {
         let key = world.read_key()?;
         let Some((field, wire)) = key else { break };
@@ -454,6 +458,9 @@ pub(crate) fn decode_map(path: &Path) -> Result<MapData, MapError> {
                 });
             }
             placements.push(read_placement(&mut world)?);
+        } else if (field, wire) == (4, WireType::LengthDelimited) {
+            let length = usize::try_from(world.read_uint32()?).expect("a u32 length fits in usize");
+            paths.read(world.read_slice(length)?);
         } else if field == 1 || field == 2 || field == 3 {
             return Err(MapError::Format("mistyped map field"));
         } else {
@@ -476,6 +483,7 @@ pub(crate) fn decode_map(path: &Path) -> Result<MapData, MapError> {
         size,
         layers,
         placements,
+        paths,
     })
 }
 

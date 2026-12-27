@@ -1,87 +1,47 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isEditingTarget, playbackShortcut, seekKeyTarget, trackSeekKey } from '../../src/state/shortcuts.ts';
-import type { PlaybackKey, ShortcutTarget } from '../../src/state/shortcuts.ts';
+import { commandFor, COMMANDS, keyText } from '../../src/state/commands/index.ts';
+import type { ReplayUI } from '../../src/state/replayUi.ts';
+import { isEditingTarget } from '../../src/state/shortcuts.ts';
 
-function key(code: string, extra: Partial<PlaybackKey> = {}): PlaybackKey {
-  return { code, shiftKey: false, altKey: false, metaKey: false, ctrlKey: false, preventDefault: () => {}, ...extra };
+/** A viewer that writes down what the keys want. */
+function target(): { ui: ReplayUI; calls: string[] } {
+  const calls: string[] = [];
+  const log = (name: string) => (...values: unknown[]): void => { calls.push([name, ...values].join(' ')); };
+  const time = Object.fromEntries(['togglePlay', 'skip', 'step', 'toStart', 'toEnd', 'faster', 'slower', 'replaySlowly'].map(name => [name, log(name)]));
+  return { ui: { time, back: log('back') } as unknown as ReplayUI, calls };
 }
 
-function target(overrides: Partial<ShortcutTarget> = {}): ShortcutTarget & { seeks: number[]; toggles: number } {
-  const seeks: number[] = [];
-  const unit = {
-    seeks,
-    toggles: 0,
-    hasSnapshot: () => true,
-    cursorMs: () => 5_000,
-    durationMs: () => 60_000,
-    togglePlay: () => { unit.toggles++; },
-    seek: (tMs: number) => { seeks.push(tMs); },
-    ...overrides,
-  };
-  return unit;
-}
-
-test('seek keys step one second, ten with Shift, and clamp to the replay', () => {
-  assert.equal(seekKeyTarget('ArrowLeft', 5_000, 60_000, false), 4_000);
-  assert.equal(seekKeyTarget('ArrowRight', 5_000, 60_000, false), 6_000);
-  assert.equal(seekKeyTarget('ArrowRight', 5_000, 60_000, true), 15_000);
-  assert.equal(seekKeyTarget('ArrowLeft', 5_000, 60_000, true), 0);
-  assert.equal(seekKeyTarget('Home', 5_000, 60_000, false), 0);
-  assert.equal(seekKeyTarget('End', 5_000, 60_000, false), 60_000);
-  assert.equal(seekKeyTarget('ArrowRight', 59_500, 60_000, false), 60_000);
-  assert.equal(seekKeyTarget('KeyW', 5_000, 60_000, false), null);
-  assert.equal(seekKeyTarget('Space', 5_000, 60_000, false), null);
+test('each time key does one thing', () => {
+  const { ui, calls } = target();
+  for (const code of ['Space', 'ArrowLeft', 'ArrowRight', 'KeyJ', 'KeyL', 'Comma', 'Period', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'KeyR', 'Backspace']) commandFor(code)!.run!(ui, false);
+  assert.deepEqual(calls, [
+    'togglePlay', 'skip -5000 false', 'skip 5000 false', 'skip -10000 false', 'skip 10000 false', 'step -1 false', 'step 1 false',
+    'faster', 'slower', 'toStart', 'toEnd', 'replaySlowly', 'back',
+  ]);
 });
 
-test('the track and the global shortcut share one seek step', () => {
-  // Both entry points call seekKeyTarget, so one key press maps to one target.
-  const unit = target();
-  playbackShortcut(key('ArrowRight', { shiftKey: true }), unit, false);
-  assert.deepEqual(unit.seeks, [seekKeyTarget('ArrowRight', 5_000, 60_000, true)]);
-  assert.equal(unit.seeks.length, 1, 'one key press seeks once');
+test('only the keys that go through the time repeat while they are held', () => {
+  const { ui, calls } = target();
+  for (const command of COMMANDS) if (command.group === 'time' && command.repeats) command.run!(ui, true);
+  assert.deepEqual(calls, ['skip -5000 true', 'skip 5000 true', 'skip -10000 true', 'skip 10000 true', 'step -1 true', 'step 1 true']);
 });
 
-test('the track handles a seek key once and stops the global shortcut', () => {
-  const unit = target();
-  let prevented = 0, stopped = 0;
-  const event = {
-    ...key('ArrowRight', { shiftKey: true }),
-    preventDefault: () => { prevented++; },
-    stopPropagation: () => { stopped++; },
-  };
-  // One dispatch path: the track first, then the global shortcut only when the
-  // track did not handle the key.
-  const dispatch = (): void => {
-    if (trackSeekKey(event, 5_000, 60_000, unit.seek)) return;
-    playbackShortcut(event, unit, false);
-  };
-  dispatch();
-  assert.equal(prevented, 1);
-  assert.equal(stopped, 1, 'the track stops propagation');
-  assert.deepEqual(unit.seeks, [seekKeyTarget('ArrowRight', 5_000, 60_000, true)]);
-  assert.equal(unit.seeks.length, 1, 'the global handler does not seek again');
+test('the texts of the keys come from the commands', () => {
+  assert.deepEqual(['play', 'step-back', 'step-forward', 'faster', 'slow-replay', 'jump-back', 'export-chat'].map(keyText), ['Space', ',', '.', '↑', 'R', 'Backspace', '']);
 });
 
-test('Space toggles playback and modifiers or editors suppress it', () => {
-  const unit = target();
-  playbackShortcut(key('Space'), unit, false);
-  assert.equal(unit.toggles, 1);
-  playbackShortcut(key('Space'), unit, true);
-  playbackShortcut(key('Space', { ctrlKey: true }), unit, false);
-  const empty = target({ hasSnapshot: () => false });
-  playbackShortcut(key('Space'), empty, false);
-  assert.equal(unit.toggles, 1);
-  assert.equal(empty.toggles, 0);
-  assert.deepEqual(unit.seeks, []);
-});
-
-test('a non-seek key is ignored and does not preventDefault', () => {
-  const unit = target();
-  let prevented = 0;
-  playbackShortcut({ ...key('KeyW'), preventDefault: () => { prevented++; } }, unit, false);
-  assert.equal(prevented, 0);
-  assert.deepEqual(unit.seeks, []);
+test('only text fields take letters', () => {
+  class HTMLElement { isContentEditable = false; }
+  class HTMLInputElement extends HTMLElement { type: string; constructor(type: string) { super(); this.type = type; } }
+  class HTMLTextAreaElement extends HTMLElement {}
+  const before = { HTMLElement: globalThis.HTMLElement, HTMLInputElement: globalThis.HTMLInputElement, HTMLTextAreaElement: globalThis.HTMLTextAreaElement };
+  Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement });
+  try {
+    for (const type of ['text', 'search']) assert.equal(isEditingTarget(new HTMLInputElement(type)), true);
+    for (const type of ['checkbox', 'range', 'button']) assert.equal(isEditingTarget(new HTMLInputElement(type)), false);
+    assert.equal(isEditingTarget(new HTMLElement()), false);
+  } finally { Object.assign(globalThis, before); }
 });
 
 test('the editing target check has no DOM and accepts any value', () => {

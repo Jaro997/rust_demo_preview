@@ -34,9 +34,9 @@ const SAND_CHANNEL: usize = 2;
 
 /// One channel-major color layer backing the surface bake.
 pub(super) struct ChannelGrid<'a> {
-    raw: &'a [u8],
-    native_side: usize,
-    channels: usize,
+    pub(super) raw: &'a [u8],
+    pub(super) native_side: usize,
+    pub(super) channels: usize,
 }
 
 impl<'a> ChannelGrid<'a> {

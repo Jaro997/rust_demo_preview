@@ -535,16 +535,19 @@ dependencies = [
 name = "demo_parser_gamefiles"
 version = "0.1.0"
 dependencies = [
+ "png",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "zstd",
 ]
 
 [[package]]
 name = "demo_parser_launcher"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "demo_parser_assets",
  "demo_parser_cli",

@@ -56,6 +56,10 @@ pub(crate) struct PackResult {
     pub(crate) skipped: bool,
     /// Reason why the file has no replay.
     pub(crate) no_replay: Option<String>,
+    /// Length of the recording, when the tool named it.
+    pub(crate) duration_ms: Option<u64>,
+    /// Events of the recording, when the tool named them.
+    pub(crate) events: Option<u64>,
 }
 
 /// One demo queued for a run.
@@ -96,7 +100,7 @@ impl DemoTask {
                 TaskKind::Replay if self.started.is_none() => "Waiting".to_owned(),
                 TaskKind::Replay => "Converting".to_owned(),
                 TaskKind::Restore => "Restoring".to_owned(),
-                TaskKind::Extract(_) => "Extracting".to_owned(),
+                TaskKind::Extract(_) => "Exporting".to_owned(),
                 TaskKind::Trim { .. } => "Trimming".to_owned(),
             },
             TaskState::Done => match &self.pack {
@@ -105,6 +109,26 @@ impl DemoTask {
             },
             TaskState::Failed(message) => format!("Failed: {message}"),
         }
+    }
+
+    /// Last line of the log of a converted demo.
+    #[must_use]
+    pub(crate) fn result_text(&self) -> Option<String> {
+        let pack = self.pack.as_ref()?;
+        let mut parts = Vec::new();
+        if let Some(duration) = pack.duration_ms {
+            let seconds = duration / 1000;
+            parts.push(format!("{}:{:02} long", seconds / 60, seconds % 60));
+        }
+        if let Some(events) = pack.events {
+            parts.push(format!("{} events", grouped(events)));
+        }
+        parts.push(format!(
+            "{} → {}",
+            megabytes(pack.demo_bytes),
+            megabytes(pack.pack_bytes)
+        ));
+        Some(format!("Result: {}", parts.join(", ")))
     }
 
     /// Frontend state name.
@@ -136,6 +160,28 @@ fn done_text(pack: &PackResult) -> String {
     )
 }
 
+/// Whole number with a comma after every three digits.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// Size as the list of the page shows it.
+fn megabytes(bytes: u64) -> String {
+    let tenths = (u128::from(bytes) * 10 + (1 << 19)) >> 20;
+    if tenths < 100 {
+        return format!("{}.{} MB", tenths / 10, tenths % 10);
+    }
+    format!("{} MB", (u128::from(bytes) + (1 << 19)) >> 20)
+}
+
 /// Size with two decimals, as in the tables of the page.
 fn mebibytes(bytes: u64) -> String {
     let hundredths = (u128::from(bytes) * 100 + (1 << 19)) >> 20;
@@ -145,7 +191,7 @@ fn mebibytes(bytes: u64) -> String {
 /// One demo with work that runs in its own child process.
 pub(crate) struct PerTaskJob {
     pub(super) task: DemoTask,
-    /// Output file, or output folder for a trim.
+    /// Output file.
     pub(super) output: PathBuf,
 }
 

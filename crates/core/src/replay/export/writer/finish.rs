@@ -84,8 +84,10 @@ impl ArchiveWriter {
             metadata: entries.metadata.uncompressed_len,
             heights: entries.heights.uncompressed_len,
             surface: entries.surface.uncompressed_len,
+            ground: entries.ground.as_ref().map(|entry| entry.uncompressed_len),
         };
-        for entry in [entries.metadata, entries.heights, entries.surface] {
+        let required = [entries.metadata, entries.heights, entries.surface];
+        for entry in required.into_iter().chain(entries.ground) {
             self.push_staged(entry)?;
         }
         Ok(lengths)
@@ -197,6 +199,8 @@ struct TerrainLengths {
     heights: u64,
     /// `terrain/surface.png` bytes.
     surface: u64,
+    /// `terrain/ground.bin` bytes.
+    ground: Option<u64>,
 }
 
 fn terrain_index(lengths: TerrainLengths) -> contract::TerrainIndex {
@@ -216,5 +220,10 @@ fn terrain_index(lengths: TerrainLengths) -> contract::TerrainIndex {
             bytes: lengths.surface,
             records: 0,
         },
+        ground: lengths.ground.map(|bytes| contract::ArchiveEntry {
+            path: paths::TERRAIN_GROUND.to_owned(),
+            bytes,
+            records: 0,
+        }),
     }
 }

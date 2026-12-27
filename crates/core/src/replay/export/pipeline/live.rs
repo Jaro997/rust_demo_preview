@@ -12,6 +12,7 @@ mod columns;
 mod heights;
 mod pack;
 mod view_file;
+mod voices;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -24,7 +25,8 @@ use serde::Serialize;
 
 use self::checkpoints::{CheckpointStore, Version};
 use self::pack::{ChunkPacker, PackError};
-pub(crate) use self::view_file::{VIEW_VERSION, ViewIndex};
+pub(crate) use self::view_file::ViewIndex;
+use self::voices::Voices;
 use super::{
     DecodeWave, ExportItem, ExportSink, NormalizeError, NormalizedReduction, NormalizerStage,
     WRITER_LANE_DEPTH, WriterMessage, join_stage, normalize_waves,
@@ -67,6 +69,8 @@ pub enum LiveTerrainPart {
     Heights,
     /// PNG surface.
     Surface,
+    /// Ground part, if the terrain has one.
+    Ground,
 }
 
 /// Result of a terrain load for [`LiveReplay`].
@@ -120,6 +124,7 @@ struct Board {
     events: Vec<Arc<[u8]>>,
     checkpoints: CheckpointStore,
     terrain: Option<(Arc<[u8]>, Arc<Terrain>)>,
+    voices: Voices,
 }
 
 /// State shared by the decode threads and the readers.
@@ -224,6 +229,7 @@ impl LiveReplay {
                 events: Vec::new(),
                 checkpoints: CheckpointStore::new(),
                 terrain: None,
+                voices: Voices::default(),
             }),
             changed: Condvar::new(),
             cancelled: AtomicBool::new(false),
@@ -333,7 +339,16 @@ impl LiveReplay {
         Ok(Some(chunks))
     }
 
-    /// One terrain file, or `None` while the session has no terrain.
+    /// What players said, from voice record number `from` on.
+    ///
+    /// `docs/live-playback.md` describes the bytes. The records are in no file that
+    /// this crate writes.
+    #[must_use]
+    pub fn voices(&self, from: usize) -> Vec<u8> {
+        self.shared.board().voices.reply(from)
+    }
+
+    /// One terrain file, or `None` while the session does not have it.
     #[must_use]
     pub fn terrain(&self, part: LiveTerrainPart) -> Option<Vec<u8>> {
         let (metadata, terrain) = self.shared.board().terrain.clone()?;
@@ -341,6 +356,7 @@ impl LiveReplay {
             LiveTerrainPart::Metadata => metadata.to_vec(),
             LiveTerrainPart::Heights => terrain.heights.clone(),
             LiveTerrainPart::Surface => terrain.surface.clone(),
+            LiveTerrainPart::Ground => return terrain.ground.clone(),
         })
     }
 }
@@ -498,6 +514,7 @@ fn decode_waves(
     mut decoder: Decoder,
     bytes: &[u8],
     waves: &SyncSender<DecodeWave>,
+    shared: &Shared,
 ) -> Result<Decoder, ReplayError> {
     let mut scanner = DemoScanner::new(bytes)?;
     let mut slices: Vec<RecordSlice> = Vec::with_capacity(WAVE_SLICES);
@@ -516,6 +533,10 @@ fn decode_waves(
                 }
             }
         }
+        let found = voices::collect(bytes, &slices);
+        if !found.is_empty() {
+            shared.board().voices.extend(found);
+        }
         if let Some(last) = slices.last() {
             let chunks = decoder
                 .decode_slices_chunked(bytes, &slices)
@@ -531,9 +552,11 @@ fn decode_waves(
             }
         }
         if let Some(error) = broken {
+            shared.board().voices.finish();
             return Err(error.into());
         }
         if slices.len() < size {
+            shared.board().voices.finish();
             return Ok(decoder);
         }
         size = WAVE_SLICES;
@@ -696,7 +719,7 @@ fn run(shared: &Shared, bytes: &[u8]) -> Result<(), ReplayError> {
     };
     std::thread::scope(|scope| {
         let publishing = scope.spawn(move || publisher.run(batch_rx));
-        let decoding = scope.spawn(move || decode_waves(decoder, bytes, &wave_tx));
+        let decoding = scope.spawn(move || decode_waves(decoder, bytes, &wave_tx, shared));
         // The reducer owns both lanes, so its end also ends the other stages.
         let reduced = normalize_waves(stage);
         let waves_done = join_stage(decoding, "prefetch");

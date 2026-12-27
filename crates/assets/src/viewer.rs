@@ -11,6 +11,7 @@ mod check;
 mod classify;
 mod fetch;
 mod local;
+mod path_id;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ mod tests;
 pub use check::check_assets;
 pub use fetch::fetch_assets;
 pub(crate) use local::local_catalog;
+pub(crate) use path_id::path_id;
 
 /// Summary of one `fetch_assets` run.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -94,9 +94,11 @@ fn existing(input: &Path, output: &Path, options: &ExportOptions<'_>) -> Result<
         && pack.is_from(input)
     {
         let has_demo = pack.demo().is_some();
+        // An old replay with missing deaths is made again.
+        let has_replay = pack.is_playable() && pack.lists_all_deaths();
         let complete = match options.contents {
-            ContentsArg::Full => has_demo && pack.is_playable(),
-            ContentsArg::Replay => pack.is_playable(),
+            ContentsArg::Full => has_demo && has_replay,
+            ContentsArg::Replay => has_replay,
             ContentsArg::Demo => has_demo,
         };
         if complete {

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AdvanceDelta, EngineTiming, Snapshot, TerrainData, WorkerReply, WorkerRequest } from '../../src/replay/types.ts';
 import type { WorkerArchive, WorkerCore, WorkerEngine } from '../../src/replay/replay.worker.ts';
+import { groundBuffers, unpackGround } from '../../src/replay/ground.ts';
 import { archiveBlob, fixture } from './conformance.ts';
+import { groundSample } from './groundSample.ts';
 
 const replies: WorkerReply[] = [];
 (globalThis as unknown as { postMessage: (data: WorkerReply) => void }).postMessage = (data: WorkerReply) => replies.push(data);
@@ -29,8 +31,8 @@ async function waitUntil(condition: () => boolean): Promise<void> {
   throw new Error('condition did not hold');
 }
 
-const emptySnapshot = (afterSeq: number): Snapshot => ({ tMs: afterSeq, afterSeq, entities: [], chat: [], endpoints: [], activity: [] });
-const emptyDelta = (afterSeq: number): AdvanceDelta => ({ tMs: afterSeq, afterSeq, changed: [], removed: [], chat: [], endpoints: [], activity: [] });
+const emptySnapshot = (afterSeq: number): Snapshot => ({ tMs: afterSeq, afterSeq, entities: [], chat: [], endpoints: [], activity: [], signals: [] });
+const emptyDelta = (afterSeq: number): AdvanceDelta => ({ tMs: afterSeq, afterSeq, changed: [], removed: [], chat: [], endpoints: [], activity: [], signals: [] });
 const TIMING: EngineTiming = { reduceMs: 1, chatMs: 2, endpointsMs: 3, checkpointMs: 4, activityMs: 5 };
 
 class StubArchive implements WorkerArchive {
@@ -171,7 +173,7 @@ test('a domain error reply carries its generation and message', async () => {
   core.handle({ type: 'close' });
 });
 
-test('cancel aborts an in-flight seek and the next advance starts from the client cursor', async () => {
+test('an advance aborts an in-flight seek and starts from the client cursor', async () => {
   const engine = new StubEngine();
   const { core, replies } = await openCore(engine);
 
@@ -180,12 +182,10 @@ test('cancel aborts an in-flight seek and the next advance starts from the clien
   const seek = engine.seeks[0];
   assert.equal(seek.signal.aborted, false);
 
-  core.handle({ type: 'cancel' });
-  assert.equal(seek.signal.aborted, true);
-
   // The client still holds the open cursor, so the advance continues forward
   // instead of falling back to a seek.
   core.handle({ type: 'advance', tMs: 600, afterSeq: engine.afterSeq, generation: 3 });
+  assert.equal(seek.signal.aborted, true);
   const advance = await waitForIn(replies, reply => 'generation' in reply && reply.generation === 3);
   assert.equal(advance.type, 'advance');
   assert.deepEqual(engine.advances, [600]);
@@ -206,4 +206,16 @@ test('a large state goes to the page in parts, right before its reply', async ()
   assert.deepEqual(replies.map(reply => reply.type), ['rows', 'rows', 'advance']);
   const rows = replies.flatMap(reply => reply.type === 'rows' ? reply.rows : reply.type === 'advance' ? reply.delta.changed : []);
   assert.deepEqual(rows.map(row => row.entity), Array.from({ length: 4500 }, (_, i) => `${i + 1}:0`));
+});
+
+test('the ground of a terrain moves to the page without a copy', async () => {
+  const ground = unpackGround(groundSample()), terrain = { heights: new Float32Array(4), surface: new Uint8Array(6), ground } as unknown as TerrainData;
+  class GroundArchive extends StubArchive { override async terrain(): Promise<TerrainData | null> { return terrain; } }
+  const moved = new Map<WorkerReply, Transferable[]>();
+  const core = new workerModule.WorkerCore({ openArchive: () => Promise.resolve(new GroundArchive()), createEngine: () => new StubEngine(), post: (reply, transfer = []) => { moved.set(reply, transfer); } });
+  core.handle({ type: 'open', file: new Blob(), generation: 1 });
+  await waitUntil(() => [...moved.keys()].some(reply => reply.type === 'ready'));
+  const [reply, transfer] = [...moved].find(([item]) => item.type === 'ready')!;
+  assert.ok(reply.type === 'ready' && reply.terrain?.ground === ground);
+  assert.deepEqual(new Set(transfer), new Set([terrain.heights.buffer, terrain.surface.buffer, ...groundBuffers(ground)]));
 });

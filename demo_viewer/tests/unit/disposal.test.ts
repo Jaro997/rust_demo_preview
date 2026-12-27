@@ -12,7 +12,7 @@ import type { EntityVisual } from '../../src/scene/entityVisual.ts';
 
 function fakeContext(): CanvasRenderingContext2D {
   return {
-    fillStyle: '', strokeStyle: '', font: '', textAlign: '', textBaseline: '', lineWidth: 1,
+    canvas: { width: 512, height: 48 }, fillStyle: '', strokeStyle: '', font: '', textAlign: '', textBaseline: '', lineWidth: 1,
     clearRect() {}, fillRect() {}, strokeRect() {}, fillText() {}, drawImage() {},
     measureText: (text: string) => ({ width: text.length * 10 }) as TextMetrics,
   } as unknown as CanvasRenderingContext2D;
@@ -56,6 +56,13 @@ function installDom(): () => void {
   };
 }
 
+/** What the drawing of the sky's and the ground's own pictures asks of a renderer. */
+const bakes = {
+  domElement: fakeCanvas(), getRenderTarget: () => null, setRenderTarget() {}, initRenderTarget() {}, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+  compileAsync: async () => {}, compile() {}, clear() {}, shadowMap: {}, properties: { get: () => ({}) },
+  getContext: () => ({ blitFramebuffer() {} }), state: { buffers: { depth: { getReversed: () => false } }, setScissorTest() {}, bindFramebuffer() {} },
+};
+
 function visual(): EntityVisual {
   return {
     entity: '1:0', name: 'Wall', category: 'building', prefabId: 1, position: [0, 0, -10],
@@ -64,7 +71,7 @@ function visual(): EntityVisual {
   };
 }
 
-test('LabelRenderer.remove disposes its sprite resources', () => {
+test('the labels leave the picture with their replay, and release what they hold at the end', () => {
   const restore = installDom();
   try {
     const scene = new THREE.Scene();
@@ -75,25 +82,37 @@ test('LabelRenderer.remove disposes its sprite resources', () => {
       playerFullLabelDistance: 100, playerLabelDistance: 500,
       playerGearVisible: false, playerBeltVisible: false,
     };
+    const painted: number[][] = [];
+    const renderer = {
+      ...bakes, capabilities: { maxTextureSize: 4096 }, initTexture() {}, state: { bindTexture() {}, pixelStorei() {} },
+      getContext: () => ({ texSubImage2D: (...numbers: number[]) => { painted.push(numbers.slice(2, 6)); } }),
+    } as unknown as THREE.WebGLRenderer;
+    let rows = [visual(), { ...visual(), entity: '2:0', name: 'Door', position: [0, 0, -5] as [number, number, number] }];
     const labels = new LabelRenderer({
-      scene, canvas: fakeCanvas(), camera,
-      entities: () => [new LabelRows().fill([visual()])], hidden: () => false, snapshotRow: () => undefined,
+      scene, renderer, canvas: fakeCanvas(), camera,
+      entities: () => [new LabelRows().fill(rows)], hidden: () => false, snapshotRow: () => undefined,
     });
+    const mesh = scene.children[0] as THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
     labels.draw(settings);
-    const sprite = scene.children.find(child => child instanceof THREE.Sprite) as THREE.Sprite | undefined;
-    assert.ok(sprite, 'one label sprite is drawn');
-    assert.ok(sprite.material.map, 'the sprite has a texture');
-    const texture = sprite.material.map;
-    const geometry = sprite.geometry;
-    let textureDisposed = false, geometryDisposed = false;
-    texture.addEventListener('dispose', () => { textureDisposed = true; });
-    geometry.addEventListener('dispose', () => { geometryDisposed = true; });
+    assert.equal(mesh.visible && mesh.geometry.instanceCount, 2, 'one mesh draws both labels');
+    const place = mesh.geometry.getAttribute('place');
+    assert.deepEqual([place.getZ(0), place.getZ(1)], [-10, -5], 'the nearest one covers the other');
+    assert.equal(painted.length, 2);
+    assert.notDeepEqual(painted[0], painted[1], 'each has its own area');
+    labels.draw(settings);
+    assert.equal(painted.length, 2, 'a picture that stays is not painted again');
+    rows = [visual()];
+    labels.draw(settings);
+    assert.equal(mesh.geometry.instanceCount, 1);
 
     labels.remove();
-
-    assert.equal(scene.children.includes(sprite), false, 'the sprite leaves the scene');
-    assert.equal(textureDisposed, true, 'the label texture is released');
-    assert.equal(geometryDisposed, true, 'the shared label geometry is released');
+    assert.equal(mesh.visible, false);
+    const disposed: string[] = [];
+    (mesh.material.uniforms.sheet.value as THREE.Texture).addEventListener('dispose', () => { disposed.push('texture'); });
+    mesh.geometry.addEventListener('dispose', () => { disposed.push('geometry'); });
+    labels.dispose();
+    assert.deepEqual(disposed, ['texture', 'geometry']);
+    assert.equal(scene.children.length, 0);
   } finally {
     restore();
   }
@@ -104,9 +123,10 @@ test('ReplayScene.dispose releases its renderer and observer', () => {
   try {
     let disposed = false;
     const renderer = {
+      ...bakes,
       extensions: { has: () => false },
       toneMapping: 0, outputColorSpace: '', setPixelRatio() {}, setSize() {}, setOpaqueSort() {}, setTransparentSort() {},
-      render() {}, dispose() { disposed = true; },
+      render() {}, compile() {}, info: { programs: [] }, dispose() { disposed = true; },
       capabilities: { getMaxAnisotropy: () => 1 },
     } as unknown as THREE.WebGLRenderer;
     class FakeObserver {
@@ -149,6 +169,7 @@ test('models that are only loaded ahead wait for the first picture', async () =>
       return Promise.resolve(new Response('', { status: 404 }));
     };
     const renderer = {
+      ...bakes,
       extensions: { has: () => false }, toneMapping: 0, outputColorSpace: '', setPixelRatio() {}, setSize() {}, setOpaqueSort() {}, setTransparentSort() {},
       render() { pictures++; }, dispose() {}, info: { programs: [] },
       capabilities: { getMaxAnisotropy: () => 1 },

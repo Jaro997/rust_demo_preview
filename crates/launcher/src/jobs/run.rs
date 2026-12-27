@@ -105,8 +105,10 @@ impl ExportRun {
                 } => trim_args(&task.demo, &job.output, start_ms, end_ms, style),
             };
             let folder = match task.kind {
-                TaskKind::Trim { .. } | TaskKind::Restore => Some(job.output.as_path()),
-                TaskKind::Replay | TaskKind::Extract(_) => job.output.parent(),
+                TaskKind::Restore => Some(job.output.as_path()),
+                TaskKind::Replay | TaskKind::Extract(_) | TaskKind::Trim { .. } => {
+                    job.output.parent()
+                }
             };
             let outputs = folder
                 .map(|path| OutputFolder {

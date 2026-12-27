@@ -6,13 +6,13 @@ use std::time::UNIX_EPOCH;
 use serde_json::{Value, json};
 
 /// One demo file row.
-struct DemoEntry {
-    name: String,
+pub(super) struct DemoEntry {
+    pub(super) name: String,
     /// Lowercase name used for the case-insensitive sort.
-    sort_key: String,
+    pub(super) sort_key: String,
     /// Seconds since the Unix epoch, or `None` when the time is unreadable.
-    mtime: Option<f64>,
-    size_bytes: u64,
+    pub(super) mtime: Option<f64>,
+    pub(super) size_bytes: u64,
 }
 
 impl DemoEntry {
@@ -26,8 +26,14 @@ impl DemoEntry {
     }
 }
 
-/// List `.dem` files in `folder`, sorted by lowercased name.
+/// Rows of the `.dem` files in `folder`, sorted by lowercased name.
 pub(crate) fn scan_demos(folder: &Path) -> Result<Vec<Value>, String> {
+    let demos = demo_entries(folder)?;
+    Ok(demos.iter().map(DemoEntry::json).collect())
+}
+
+/// `.dem` files in `folder`, sorted by lowercased name.
+pub(super) fn demo_entries(folder: &Path) -> Result<Vec<DemoEntry>, String> {
     let read_error =
         |error: std::io::Error| format!("Cannot read demos in {}: {error}.", folder.display());
     let entries = std::fs::read_dir(folder).map_err(read_error)?;
@@ -43,7 +49,19 @@ pub(crate) fn scan_demos(folder: &Path) -> Result<Vec<Value>, String> {
             .cmp(&right.sort_key)
             .then_with(|| left.name.cmp(&right.name))
     });
-    Ok(demos.iter().map(DemoEntry::json).collect())
+    Ok(demos)
+}
+
+/// Endings of the files that the viewer opens through the launcher.
+pub(crate) const WATCHABLE: [&str; 2] = ["dem", "rustpack"];
+
+/// File name of a demo or a pack file, by its ending.
+pub(crate) fn watchable_name(path: &Path) -> Option<&str> {
+    let ending = path.extension()?;
+    let known = WATCHABLE
+        .iter()
+        .any(|kind| ending.eq_ignore_ascii_case(kind));
+    path.file_name().filter(|_| known)?.to_str()
 }
 
 /// Demo or pack file in `folder` whose name is exactly `name`.
@@ -57,7 +75,7 @@ pub(crate) fn find_demo(folder: &Path, name: &str) -> Option<PathBuf> {
         .find(|entry| entry.file_name() == name)
         .map(|entry| entry.path())
         .filter(|path| {
-            ["dem", "rustpack"]
+            WATCHABLE
                 .iter()
                 .any(|kind| demo_entry(path, kind).is_some())
         })

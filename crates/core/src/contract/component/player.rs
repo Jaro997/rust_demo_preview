@@ -1,5 +1,5 @@
 //! Player components: identity, affiliation, combat, inventory, metabolism,
-//! model state, held item, equipment, progression, and misc.
+//! model state, held item, equipment, progression, misc, and emote.
 
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +7,9 @@ use crate::contract::{
     Container, ContractError, EntityKey, F32, I64Str, ItemUid, Req, SteamId, U64Str,
 };
 
-use super::{Component, ComponentContext, check_reference, ordered_links, sweep_opt_str};
+use super::{
+    Component, ComponentContext, check_reference, check_safe, ordered_links, sweep_opt_str,
+};
 
 /// Player identity component.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,6 +19,23 @@ pub(crate) struct PlayerComponent {
     pub(crate) steam_id: Req<SteamId>,
     /// Current display name when known.
     pub(crate) name: Req<String>,
+    /// Look of the character. Only newer recordings have it, so the key is
+    /// absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) appearance: Option<PlayerAppearance>,
+}
+
+/// Look of a player character as the game packs it. The meaning of the bits is
+/// not decoded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct PlayerAppearance {
+    /// Main packed word.
+    pub(crate) packed: U64Str,
+    /// Further packed bits.
+    pub(crate) extra: u32,
+    /// Cosmetic IDs in recorded order.
+    pub(crate) cosmetics: Vec<u32>,
 }
 
 /// Clan and team affiliation component.
@@ -142,6 +161,33 @@ pub(crate) struct MiscComponent {
     pub(crate) mortar_cooldown: Req<F32>,
 }
 
+/// Emote that a player began. An emote that ends by itself keeps its component:
+/// how long it takes is known to the game files only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct EmoteComponent {
+    /// `gestureId` of the gesture in the game files.
+    pub(crate) id: u32,
+    /// Time of its start. For a player who comes into view during a looped
+    /// emote, the time at which the player appears.
+    pub(crate) start_ms: u64,
+    /// End of a game of rock, paper, scissors; the key is absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rps: Option<RpsResult>,
+}
+
+/// What the game of rock, paper, scissors gave one player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RpsResult {
+    /// Time at which the hands show.
+    pub(crate) t_ms: u64,
+    /// 0 rock, 1 paper, 2 scissors.
+    pub(crate) hand: i32,
+    /// 0 won, 1 lost, 2 draw.
+    pub(crate) outcome: i32,
+}
+
 impl Component for PlayerComponent {
     fn sweep(&self, path: &str) -> Result<(), ContractError> {
         sweep_opt_str(&self.name, path)
@@ -186,6 +232,14 @@ impl Component for EquipmentComponent {
 }
 impl Component for ProgressionComponent {}
 impl Component for MiscComponent {}
+impl Component for EmoteComponent {
+    fn validate(&self, path: &str, _context: ComponentContext) -> Result<(), ContractError> {
+        check_safe(self.start_ms, path)?;
+        self.rps
+            .as_ref()
+            .map_or(Ok(()), |rps| check_safe(rps.t_ms, path))
+    }
+}
 
 fn check_container(container: &Container, path: &str) -> Result<(), ContractError> {
     let mut slots = rustc_hash::FxHashSet::default();

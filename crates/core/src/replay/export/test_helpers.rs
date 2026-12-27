@@ -212,6 +212,7 @@ pub(crate) fn synthetic_terrain() -> Terrain {
         heights: vec![0; 4 * 4],
         surface: synthetic_png(1, 1),
         surface_size: (1, 1),
+        ground: Some(crate::terrain::ground_sample()),
         warnings: vec!["synthetic bake warning".to_owned()],
     }
 }

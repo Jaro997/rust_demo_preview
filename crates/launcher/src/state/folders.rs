@@ -37,8 +37,17 @@ struct Settings {
     /// Maps folder that is searched before the client's.
     #[serde(rename = "maps_dir")]
     maps: Option<PathBuf>,
+    /// Folder that receives converted files.
+    #[serde(rename = "output_dir")]
+    output: Option<PathBuf>,
     /// Copy the maps of the game that a demo uses into the map cache.
     keep_maps: bool,
+    /// Open demos in the default browser in place of the viewer window.
+    viewer_in_browser: bool,
+    /// Port of the viewer in the browser. `None` takes the first free one.
+    viewer_port: Option<u16>,
+    /// The first page with the folders was confirmed.
+    setup_done: bool,
 }
 
 impl Default for Settings {
@@ -47,7 +56,11 @@ impl Default for Settings {
             rust: None,
             demos: None,
             maps: None,
+            output: None,
             keep_maps: true,
+            viewer_in_browser: false,
+            viewer_port: None,
+            setup_done: false,
         }
     }
 }
@@ -183,6 +196,48 @@ impl Folders {
         self.change(|settings| settings.maps = folder)
     }
 
+    /// Folder that receives converted files, or `None` for the default one.
+    pub(super) fn output_dir(&self) -> Option<PathBuf> {
+        self.settings.output.clone()
+    }
+
+    pub(super) fn set_output(&mut self, folder: PathBuf) -> Result<(), String> {
+        self.change(|settings| settings.output = Some(folder))
+    }
+
+    pub(super) fn viewer_in_browser(&self) -> bool {
+        self.settings.viewer_in_browser
+    }
+
+    pub(super) fn set_viewer_in_browser(&mut self, on: bool) -> Result<(), String> {
+        self.change(|settings| settings.viewer_in_browser = on)
+    }
+
+    pub(super) fn viewer_port(&self) -> Option<u16> {
+        self.settings.viewer_port
+    }
+
+    pub(super) fn set_viewer_port(&mut self, port: Option<u16>) -> Result<(), String> {
+        self.change(|settings| settings.viewer_port = port)
+    }
+
+    pub(super) fn setup_done(&self) -> bool {
+        self.settings.setup_done
+    }
+
+    /// Keep the folders that the first page showed, also when another client is
+    /// found later.
+    pub(super) fn finish_setup(&mut self, output: PathBuf) -> Result<(), String> {
+        let rust = self.client().map(|client| client.root.clone());
+        self.change(|settings| {
+            if settings.rust.is_none() {
+                settings.rust = rust;
+            }
+            settings.output = Some(output);
+            settings.setup_done = true;
+        })
+    }
+
     pub(super) fn keeps_maps(&self) -> bool {
         self.settings.keep_maps
     }
@@ -210,28 +265,24 @@ impl Folders {
         }
     }
 
-    /// What the page shows: the three fields, what stands in for an empty one,
-    /// and what the client folder holds.
+    /// What the page shows: the folders in use, if each was chosen, and what the
+    /// client holds.
     pub(super) fn page(&self) -> Value {
-        let text = |path: &Option<PathBuf>| path.as_deref().map_or_default(path_text);
         let (status, found) = match &self.rust {
-            None => (
-                "Not set. Choose the folder of the game to use its demos, maps, and models."
-                    .to_owned(),
-                None,
-            ),
+            None => ("Not chosen.".to_owned(), None),
             Some(Err(error)) => (error.clone(), Some(false)),
             Some(Ok(client)) => (contents(client), Some(true)),
         };
-        let maps = self.client().and_then(|client| client.maps.clone());
         json!({
             "rust_dir": self.rust_text(),
             "rust_status": status,
             "rust_found": found,
-            "demo_dir": text(&self.settings.demos),
-            "demo_hint": path_text(&self.default_demo_dir()),
-            "maps_dir": text(&self.settings.maps),
-            "maps_hint": text(&maps),
+            // The person chose to go without it.
+            "rust_refused": self.settings.rust.as_ref().is_some_and(|root| root.as_os_str().is_empty()),
+            "demo_dir": path_text(&self.demo_dir()),
+            "demo_chosen": self.settings.demos.is_some(),
+            "maps_dir": self.maps_dirs().first().map_or_default(|path| path_text(path)),
+            "maps_chosen": self.settings.maps.is_some(),
         })
     }
 
@@ -373,9 +424,16 @@ mod tests {
             page["rust_status"],
             "Found 1 demo, 2 maps, and the models of the game."
         );
-        assert_eq!(page["demo_dir"], "");
-        assert_eq!(page["demo_hint"], path_text(&game.root.join("Demos")));
+        assert_eq!(page["demo_dir"], path_text(&game.root.join("Demos")));
+        assert_eq!(page["demo_chosen"], false);
         assert!(!place.data.exists(), "nothing was chosen, nothing is saved");
+        let mut folders = folders;
+        let output = place.root.join("converted");
+        folders.finish_setup(output.clone()).expect("saved");
+        let again = place.folders(&[]);
+        assert_eq!(again.model_source(), Some(game.root.as_path()));
+        assert_eq!(again.output_dir(), Some(output));
+        assert!(again.setup_done());
     }
 
     #[test]

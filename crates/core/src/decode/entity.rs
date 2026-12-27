@@ -18,10 +18,11 @@
 //! | --- | --- |
 //! | 1 | `network` (`BaseNetworkable`: uid, group, prefab ID) |
 //! | 2 | `transform`, `flags.entity`, `skin` (`BaseEntity`) |
-//! | 3 | `player`, `affiliation`, `held_item`, `equipment`, `progression`, `misc`, `inventory`, `metabolism`, `model_state`, `flags.player` (`BasePlayer`) |
+//! | 3 | `player`, `affiliation`, `held_item`, `equipment`, `progression`, `misc`, `inventory`, `metabolism`, `model_state`, `emote`, `flags.player` (`BasePlayer`) |
 //! | 4 | `WorldItem` item projection; stat observations only |
 //! | 5 | `resource` (`BaseResource`) |
 //! | 6 | `building` (`BuildingBlock`) |
+//! | 7 | `environment` (`Environment`: date and time of the game) |
 //! | 10 | `parent` (`ParentInfo`) |
 //! | 11 | Key lock code; no contract field, skipped |
 //! | 12 | `lock` (`CodeLock`) |
@@ -91,7 +92,8 @@ pub(super) mod vehicle;
 pub(super) mod weapon;
 
 use self::base::{
-    MISSING_UID, decode_base_entity, decode_network, decode_ownership, decode_parent_info,
+    MISSING_UID, decode_base_entity, decode_environment, decode_network, decode_ownership,
+    decode_parent_info,
 };
 use self::combat::decode_base_combat;
 use self::deployable::{
@@ -142,21 +144,29 @@ pub(super) struct EntityParts {
 /// | Position `150` | `transform` (position and rotation), `parent` when present |
 /// | Tick `155` | `transform` (position), `modelState`, `parent` |
 /// | RPC `149` (`UpdateItemContainer`) | `inventory` (the supplied containers) |
+/// | RPC `149` (`Client_StartGesture`, `Client_RemoteCancelledGesture`, `OnRPSResult`) | `emote` |
 /// | Flags `163` | a `flags.event`, not a component |
 /// | Sync `168` | a `sync.event`, not a component |
 ///
 /// An entity packet is authoritative for presence: a component it omits is
-/// cleared. `transform` is the one exception. Movement packets (`150`, `155`)
+/// cleared. `transform` and `emote` are the exceptions. Movement packets (`150`, `155`)
 /// own the current position and can update it between entity packets, so an
 /// entity packet that omits `transform` leaves the known transform alone.
 /// `parent`, `modelState`, and `inventory` are also updated by other packet
 /// types, but their entity packet carries the presence bit: a parent is
-/// cleared only by absence, and the player sub-messages are full values.
+/// cleared only by absence, and the player sub-messages are full values. An
+/// entity packet names only a looped emote, so its absence says nothing about
+/// the others; the end of every emote comes by RPC.
 pub(super) fn entity_clear_list(components: &PartialComponents) -> Vec<ComponentName> {
     components
         .absent_components()
         .into_iter()
-        .filter(|name| *name != ComponentName::Network && *name != ComponentName::Transform)
+        .filter(|name| {
+            !matches!(
+                name,
+                ComponentName::Network | ComponentName::Transform | ComponentName::Emote
+            )
+        })
         .collect()
 }
 
@@ -213,6 +223,7 @@ pub(super) fn decode_entities(
                 components.equipment = Some(Box::new(output.equipment));
                 components.progression = Some(Box::new(output.progression));
                 components.misc = Some(output.misc);
+                components.emote = output.emote;
             }
             4 => {
                 let mut child = component_child(reader, &mut seen, field, wire)?;
@@ -225,6 +236,10 @@ pub(super) fn decode_entities(
             6 => {
                 let mut child = component_child(reader, &mut seen, field, wire)?;
                 components.building = Some(decode_building(session, &mut child)?);
+            }
+            7 => {
+                let mut child = component_child(reader, &mut seen, field, wire)?;
+                components.environment = decode_environment(session, &mut child)?;
             }
             10 => {
                 let mut child = component_child(reader, &mut seen, field, wire)?;

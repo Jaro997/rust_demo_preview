@@ -1,10 +1,8 @@
 import { MAX_LABEL_DISTANCE, PLAYER_FULL_LABEL_DISTANCE, PLAYER_LABEL_DISTANCE } from './labels.ts';
 import type { LabelSettings } from './labels.ts';
-import type { PlayerLabelToggles, ViewToggles } from '../viewTypes.ts';
+import { DETAIL_PIXELS, defaultGraphics, type GraphicsSettings } from '../graphics.ts';
+import type { InfoRules, PlayerLabelToggles, ViewToggles } from '../viewTypes.ts';
 import type { TerrainOptions } from './terrainLayer.ts';
-
-/** Largest deviation of a simplified far-away model from the full one, in pixels. */
-const DETAIL_LIMIT = 0.25;
 
 type ViewFields = Omit<ViewToggles, 'terrainMesh' | 'terrainWireframe' | 'terrainTexture'>;
 
@@ -12,16 +10,16 @@ function defaultView(): ViewFields {
   return {
     clan: true,
     labels: false,
-    viewLines: true,
+    lookLines: false,
     showWiresPipes: false,
     showPlayers: true,
+    realPlayers: true,
     showBuildings: true,
     showDoors: true,
     showDeployables: true,
     showPrefabs: true,
     earlyBases: true,
     overlayPlayers: false,
-    simplifyFar: true,
     smoothMovement: true,
   };
 }
@@ -33,6 +31,11 @@ function defaultPlayerLabels(): PlayerLabelToggles {
 /** The scene's view toggles and player label settings. Setters only store state;
  * the scene forwards each value to the systems it drives. */
 export class ViewState {
+  /** These belong to the page and outlive a replay. */
+  graphics: GraphicsSettings = defaultGraphics();
+  rules: InfoRules = { infoHidden: false, eyesNames: 'group', wallNames: true };
+  /** In the clean picture this counts in place of the rule. Null without one. */
+  cleanInfoHidden: boolean | null = null;
   private view = defaultView();
   private playerLabels = defaultPlayerLabels();
   private fullDistance = PLAYER_FULL_LABEL_DISTANCE;
@@ -44,7 +47,15 @@ export class ViewState {
   };
 
   /** The detail limit of the view in pixels. Zero always draws full detail. */
-  get detailLimit(): number { return this.view.simplifyFar ? DETAIL_LIMIT : 0; }
+  get detailLimit(): number { return DETAIL_PIXELS[this.graphics.detail]; }
+
+  /** Nothing in the picture tells about players. */
+  get infoHidden(): boolean { return this.cleanInfoHidden ?? this.rules.infoHidden; }
+  get lookLines(): boolean { return this.view.lookLines && !this.infoHidden; }
+
+  get realPlayers(): boolean { return this.view.realPlayers; }
+  /** Bodies of players show through walls. */
+  get playerOverlay(): boolean { return this.view.overlayPlayers && !this.infoHidden; }
 
   viewToggles(terrain: TerrainOptions): ViewToggles {
     return {
@@ -77,11 +88,13 @@ export class ViewState {
 
   setLabelAnnotations(show: boolean): void { this.view.labels = show; }
 
-  setViewLines(show: boolean): void { this.view.viewLines = show; }
+  setLookLines(show: boolean): void { this.view.lookLines = show; }
 
   setWiresVisible(show: boolean): void { this.view.showWiresPipes = show; }
 
   setPlayersVisible(show: boolean): void { this.view.showPlayers = show; }
+
+  setRealPlayers(enable: boolean): void { this.view.realPlayers = enable; }
 
   setBuildingsVisible(show: boolean): void { this.view.showBuildings = show; }
 
@@ -96,8 +109,6 @@ export class ViewState {
   setPlayerOverlay(enable: boolean): void { this.view.overlayPlayers = enable; }
 
   setSmoothMovement(enable: boolean): void { this.view.smoothMovement = enable; }
-
-  setSimplifyFar(enable: boolean): void { this.view.simplifyFar = enable; }
 
   setPlayerLabelsVisible(show: boolean): void { this.playerLabels.showPlayerLabels = show; }
 

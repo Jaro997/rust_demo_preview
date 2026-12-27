@@ -18,6 +18,8 @@ export interface ModelPart {
   readonly material: THREE.Material;
   /** Colour multiplier recorded by an instanced source mesh. White for the rest. */
   readonly color: THREE.Color;
+  /** GUID of the material in the game, by which a skin finds it. */
+  readonly materialId?: string;
 }
 
 const WHITE = new THREE.Color(0xffffff);
@@ -223,6 +225,7 @@ export function flatGroup(parts: readonly ModelPart[]): THREE.Group {
     const mesh = new THREE.Mesh(part.geometry, part.material);
     mesh.userData.color = part.color;
     mesh.userData.levels = part.levels;
+    mesh.userData.materialId = part.materialId;
     flat.add(mesh);
   }
   return flat;
@@ -241,7 +244,8 @@ export function modelParts(root: THREE.Group, correction: 'none' | 'mesh-z-negat
   const parts = root.children.map(child => {
     const mesh = child as THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
     const levels = mesh.userData.levels as readonly THREE.BufferGeometry[] | undefined;
-    return { geometry: mesh.geometry, levels: levels ?? [mesh.geometry], material: mesh.material, color: (mesh.userData.color as THREE.Color | undefined) ?? WHITE };
+    const materialId = mesh.userData.materialId as string | undefined;
+    return { geometry: mesh.geometry, levels: levels ?? [mesh.geometry], material: mesh.material, color: (mesh.userData.color as THREE.Color | undefined) ?? WHITE, ...(materialId && { materialId }) };
   });
   return { parts, owned: false };
 }

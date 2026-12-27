@@ -5,13 +5,15 @@
 //! supplies the entity UID.
 
 use super::super::diagnostics::{DecoderSession, GapKind};
-use super::super::fields::{SeenFields, Supplied, read_text, read_uint32_field, read_vector3};
+use super::super::fields::{
+    SeenFields, Supplied, read_text, read_uint32_field, read_uint64_field, read_vector3,
+};
 use super::super::observation::StatPayload;
 use super::super::partial::{PartialFlags, PartialParent, PartialTransform};
 use crate::catalog::has_prefab;
 use crate::contract::{
-    F32, NetworkComponent, ObservedIdentity, PositionSource, Req, RotationSource, SkinComponent,
-    StatValue, StatValueType, TransformSpace, U64Str,
+    EnvironmentComponent, F32, NetworkComponent, ObservedIdentity, PositionSource, Req,
+    RotationSource, SkinComponent, StatValue, StatValueType, TransformSpace, U64Str,
 };
 use crate::wire::{WireError, WireReader, WireType};
 use std::num::NonZeroU64;
@@ -116,6 +118,30 @@ pub(super) fn decode_base_entity(
         },
         skin: skin.map(|id| SkinComponent { id: U64Str(id) }),
     })
+}
+
+/// Read the time of the day from `Environment.dateTime`, which is a .NET
+/// `DateTime.ToBinary`: steps of 100 ns since the year 1, with the kind of the time in
+/// the two highest bits. The server fills no weather.
+pub(super) fn decode_environment(
+    diagnostics: &mut DecoderSession,
+    reader: &mut WireReader<'_>,
+) -> Result<Option<EnvironmentComponent>, WireError> {
+    const TICKS_PER_MS: u64 = 10_000;
+    const MS_PER_DAY: u64 = 86_400_000;
+    let mut date_time: Option<u64> = None;
+    let mut seen = SeenFields::default();
+    while let Some((field, wire)) = reader.read_key()? {
+        if field == 1 {
+            read_uint64_field(reader, field, wire, &mut seen, &mut date_time)?;
+        } else {
+            diagnostics.skip_unsupported_field(reader, "Environment", field, wire)?;
+        }
+    }
+    let day_ms = date_time.map(|bits| (bits & (u64::MAX >> 2)) / TICKS_PER_MS % MS_PER_DAY);
+    Ok(day_ms
+        .and_then(|day_ms| u32::try_from(day_ms).ok())
+        .map(|day_ms| EnvironmentComponent { day_ms }))
 }
 
 pub(super) fn decode_parent_info(

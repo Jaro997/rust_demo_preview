@@ -11,6 +11,7 @@ mod map;
 mod pack;
 mod players;
 mod snapshot;
+mod summary;
 mod trim;
 
 use std::path::{Path, PathBuf};
@@ -213,6 +214,17 @@ pub(crate) fn execute(cli: &Cli) -> Result<i32> {
             output,
             reporting,
         } => inspect::run_inspect(input, output.as_deref(), &reporting.reporter()).map(|()| 0),
+        Commands::Summary {
+            input,
+            output,
+            reporting,
+        } => summary::run_summary(input, output.as_deref(), &reporting.reporter()).map(|()| 0),
+        Commands::MapPicture {
+            input,
+            output,
+            side,
+            reporting,
+        } => summary::run_map_picture(input, output, *side, &reporting.reporter()).map(|()| 0),
         Commands::Map {
             input,
             cache_dir,

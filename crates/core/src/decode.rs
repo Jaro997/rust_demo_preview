@@ -23,9 +23,9 @@ pub(crate) use fields::Supplied;
 #[cfg(test)]
 pub(crate) use observation::EntityUpdate;
 pub(crate) use observation::{
-    ChatPayload, ConvarPayload, FlagsPayload, FxPayload, GroupPayload, InventoryUpdate,
-    Observation, ObservationBody, PositionPayload, StatPayload, SyncPayload, TickPayload,
-    TokenPayload, VoicePayload,
+    ChatPayload, ConvarPayload, EmoteChange, FlagsPayload, FxPayload, GroupPayload,
+    InventoryUpdate, Observation, ObservationBody, PositionPayload, SignalPayload, StatPayload,
+    SyncPayload, TickPayload, TokenPayload, VoicePayload,
 };
 pub(crate) use partial::{
     PartialCombat, PartialComponents, PartialFlags, PartialInventory, PartialMetabolism,

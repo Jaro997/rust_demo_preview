@@ -30,6 +30,8 @@ are decimal seconds.
 | **Export world state at a timestamp** | `.\target\release\rdp-cli.exe snapshot output\out.rustreplay --at 60 -o output\snapshot.json` |
 | **Trim a `.dem` file** | `.\target\release\rdp-cli.exe trim demos\input.dem -o output\trimmed.dem --start 30 --end 180 --style synthetic` |
 | **Trim with an empty starting scene** | `.\target\release\rdp-cli.exe trim demos\input.dem -o output\trimmed.dem --start 30 --end 180 --style simple` |
+| **Sum up a demo** | `.\target\release\rdp-cli.exe summary demos\input.dem -o output\summary.json` |
+| **Draw a small picture of a map** | `.\target\release\rdp-cli.exe map-picture maps\custom.map -o output\map.png --side 384` |
 | **Check a `.rustreplay` file** | `.\target\release\rdp-cli.exe inspect output\out.rustreplay` |
 
 ## Voice export
@@ -57,6 +59,8 @@ of `-o`.
 | `players` | One input: the player document on standard output. Several inputs: `-o` is required | That file | A folder; writes `<stem>-players.json` per input | One input: standard output. Several inputs: a folder named `-` |
 | `chat` | One input: JSON Lines on standard output. Several inputs: `-o` is required | That file | A folder; writes `<stem>-chat.jsonl` per input | One input: standard output. Several inputs: a folder named `-` |
 | `snapshot` | The state document on standard output | That file | Not batch | Standard output |
+| `summary` | The summary on standard output | That file | Not batch | Standard output |
+| `map-picture` | Not allowed (`-o` is required) | That PNG file | Not batch | The file named `-` |
 | `inspect` | The description on standard output | That file | Not batch | Standard output |
 | `restore` | The recorded file name, next to the input | That file | A folder; uses the recorded names | The file named `-` |
 | `verify` | One line per file on standard output | Not applicable | Not applicable | Not applicable |
@@ -106,8 +110,16 @@ The standard-output shapes are:
   client. `demos` and `maps` are folders or `null`. `assets` is `store` for files that the viewer
   reads, `unityBundles` for a client of the older engine, or `missing`. `models` counts prefabs.
 - `assets verify-metadata`: `{"out":...}`.
-- `snapshot` and `inspect`: a pretty JSON document. They print nothing to standard output
+- `snapshot`, `inspect`, and `summary`: a pretty JSON document. They print nothing to standard output
   when `-o <file>` is given.
+
+`summary` reads the whole demo once and describes it in a few kilobytes: `durationMs`, `recordedAt`
+(start of the recording in seconds since 1970), the map, `recorder`, `mates` (everybody with the clan or
+team of the recorder), `players` (number of real players), `chat` (number of messages), and `events`.
+`events` holds the deaths of real players, the `explosives` that went off by kind, and two timelines
+with one number for each `stepMs`. `raid` is the start and the place (metres from the map centre) of the
+three minutes with the most explosives. A `.rustpack` file without the original demo has no `events`.
+A demo does not say who killed whom, and it does not name its server.
 
 ## Standard error
 
@@ -146,7 +158,7 @@ Exit code `0` means success. Exit code `2` means any failure.
 - `trim --start` and `--end` are inclusive. A trim must cut at least one side of the recording.
 - `--style` chooses the trim baseline. `synthetic` recreates the entities that are still
   present at the start. For each of them it replays every entity delta and inventory RPC of
-  the current lifetime in order, plus the last position, flags, and sync packet. It also
+  the current lifetime in order, plus the last position, model state, flags, and sync packet. It also
   writes the pre-window convar dumps. The result may not be exact, and a removed entity does
   not come back. `simple` starts with an empty scene and still writes the pre-window convar
   dumps.
@@ -157,7 +169,7 @@ Exit code `0` means success. Exit code `2` means any failure.
   would be wrong.
 - `export` writes a [`.rustpack`](rustpack-format.md) file unless the output name ends in
   `.rustreplay`, `--format rustreplay` is given, or `--export-voice` asks for voice files. It checks
-  the finished file before it takes its final name. A demo that is already converted is skipped, and
+  the finished file before it takes its final name. A demo that is already converted is skipped, unless its file misses deaths, and
   a different file is only replaced with `--overwrite`.
 - Several demos convert at the same time as long as their memory fits. `--jobs` limits their number.
 - `players`, `chat`, and `inspect` read a `.rustpack`, too. `snapshot` needs a `.rustreplay`.

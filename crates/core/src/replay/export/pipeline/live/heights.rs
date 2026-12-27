@@ -5,6 +5,8 @@
 //! from what three neighbours predict. The reader is `unpackHeights` in
 //! `demo_viewer/src/replay/packedFile.ts`.
 
+use crate::terrain::pack_differences;
+
 /// Bytes of one height.
 const HEIGHT_BYTES: usize = 4;
 
@@ -46,27 +48,7 @@ fn packed(plain: &[u8]) -> Option<Vec<u8>> {
     for level in &levels {
         out.extend_from_slice(&level.to_le_bytes());
     }
-    let at = |row: usize, column: usize| numbers[row * width + column];
-    let differences: Vec<[u8; 2]> = (0..numbers.len())
-        .map(|cell| {
-            let (row, column) = (cell / width, cell % width);
-            let expected = match (row, column) {
-                (0, 0) => 0,
-                (0, _) => at(0, column - 1),
-                (_, 0) => at(row - 1, 0),
-                _ => at(row, column - 1)
-                    .wrapping_add(at(row - 1, column))
-                    .wrapping_sub(at(row - 1, column - 1)),
-            };
-            let difference = numbers[cell].wrapping_sub(expected).cast_signed();
-            // Small differences of both signs become small numbers.
-            ((difference << 1) ^ (difference >> 15))
-                .cast_unsigned()
-                .to_le_bytes()
-        })
-        .collect();
-    out.extend(differences.iter().map(|bytes| bytes[0]));
-    out.extend(differences.iter().map(|bytes| bytes[1]));
+    pack_differences(&numbers, width, &mut out);
     Some(out)
 }
 

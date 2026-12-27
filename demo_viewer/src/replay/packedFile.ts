@@ -23,6 +23,10 @@ interface ViewIndex {
   states: Block[];
   events: Block[];
   terrain: [Block, Block, Block] | null;
+  /** Ground part of the terrain; files from before it do not have it. */
+  ground?: Block | null;
+  /** The activity rows hold every death; older files do not have the field. */
+  allDeaths?: boolean;
 }
 interface VersionTable { births: number[]; ends: number[]; entities: string[] }
 
@@ -39,7 +43,8 @@ export function fileSource(file: Blob): PackSource {
 /** Check for the name of a pack file. */
 export const isPackName = (name: string): boolean => /\.rustpack$/i.test(name);
 
-const MAGIC = 'RUSTPACK', VERSION = 1, VIEW_VERSION = 1;
+/** Version 2 of the view section can hold signals, version 3 emotes, version 4 the time of the day; the layout is the same. */
+const MAGIC = 'RUSTPACK', VERSION = 1, VIEW_VERSIONS = [1, 2, 3, 4];
 const HEADER_BYTES = 12, FOOTER_BYTES = 24;
 /** Entity versions in one block. */
 const VERSION_ROWS = 512;
@@ -257,7 +262,7 @@ async function readIndex(source: PackSource): Promise<ViewIndex> {
   const index = parse(await read(source, place[0])) as { view?: ViewIndex | null } | null;
   const section = index?.view;
   requireValue(section, 'This .rustpack file holds the recorded demo only. Restore the .dem file in the launcher to play it.');
-  requireValue(section.version === VIEW_VERSION, newer);
+  requireValue(VIEW_VERSIONS.includes(section.version), newer);
   requireValue(isCount(section.durationMs), DAMAGED);
   checkBlocks([section.updates, section.versions], at);
   checkBlocks(section.states, at);
@@ -266,6 +271,7 @@ async function readIndex(source: PackSource): Promise<ViewIndex> {
     checkBlocks(section.terrain, at);
     requireValue(section.terrain.length === 3, DAMAGED);
   }
+  if (section.ground) checkBlocks([section.ground], at);
   return section;
 }
 
@@ -332,11 +338,19 @@ export class PackedFile {
     return new PackedFile(source, index, updates, table);
   }
 
+  /** False for an older file, which misses most deaths after the first one of a player. */
+  get allDeaths(): boolean { return this.index.allDeaths === true; }
+
   /** One terrain file. */
   async terrain(part: 0 | 1 | 2): Promise<Uint8Array<ArrayBuffer>> {
     requireValue(this.index.terrain, DAMAGED);
     const bytes = await read(this.source, this.index.terrain[part]);
     return part === 1 ? unpackHeights(bytes) : bytes;
+  }
+
+  /** The packed ground part, if the file has it. */
+  async ground(): Promise<Uint8Array<ArrayBuffer> | null> {
+    return this.index.ground ? read(this.source, this.index.ground) : null;
   }
 
   /** Rows of one event block. */

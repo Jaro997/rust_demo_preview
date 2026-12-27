@@ -1,10 +1,26 @@
 use super::*;
+use crate::contract::F32;
 use crate::limits::MAX_DIAGNOSTIC_FIELDS;
 
 #[test]
 fn rpc_method_hashes_are_pinned() {
     assert_eq!(METHOD_UPDATE_ITEM_CONTAINER, 1_571_447_769);
     assert_eq!(METHOD_UPDATE_ITEM, 3_559_537_971);
+    assert_eq!(METHOD_MODEL_STATE, 1_779_218_792);
+    assert_eq!(METHOD_SIGNAL_TEXT, 2_406_343_387);
+    assert_eq!(METHOD_SIGNAL, 1_474_532_722);
+    assert_eq!(METHOD_EMOTE_START, 2_929_871_358);
+    assert_eq!(METHOD_EMOTE_CANCEL, 2_884_948_651);
+    assert_eq!(METHOD_RPS_RESULT, 313_155_704);
+    let hash = |name: &str| {
+        let mut md5 = crate::md5::Md5::new();
+        md5.update(name.as_bytes());
+        let start = u32::from_str_radix(&md5.finish_hex()[..8], 16).expect("digits");
+        start.swap_bytes()
+    };
+    assert_eq!(hash("client_startgesture"), METHOD_EMOTE_START);
+    assert_eq!(hash("client_remotecancelledgesture"), METHOD_EMOTE_CANCEL);
+    assert_eq!(hash("onrpsresult"), METHOD_RPS_RESULT);
 }
 
 #[test]
@@ -40,6 +56,17 @@ fn raw_packet_kinds_reach_their_decoders() {
         (147, le_words(&[1, 0, 2]), "group"),
         (148, le_words(&[1]), "token"),
         (149, rpc, "entity"),
+        (
+            149,
+            rpc_body(1, METHOD_MODEL_STATE, &scalar(11, 1)),
+            "model state",
+        ),
+        (
+            149,
+            rpc_body(1, METHOD_SIGNAL_TEXT, &signal_body(0, "", 5)),
+            "signal",
+        ),
+        (149, rpc_body(1, METHOD_EMOTE_CANCEL, &[]), "emote"),
         (150, position, "position"),
         (152, console_body("chat.add \"0\" \"1\" \"hi\""), "chat"),
         (153, scalar(2, 5), "effect"),
@@ -59,6 +86,9 @@ fn raw_packet_kinds_reach_their_decoders() {
             ObservationBody::Remove { .. } => "remove",
             ObservationBody::Position { .. } => "position",
             ObservationBody::Tick(_) => "tick",
+            ObservationBody::ModelState { .. } => "model state",
+            ObservationBody::Signal { .. } => "signal",
+            ObservationBody::Emote { .. } => "emote",
             ObservationBody::Chat(_) => "chat",
             ObservationBody::Stat(_) => "stat",
             ObservationBody::Effect(_) => "effect",
@@ -217,4 +247,129 @@ fn inventory_rpc_type_two_is_ignored() {
             .any(|n| n.contains("inventoryUpdateType")),
         "type-two ignore stays labelled"
     );
+}
+
+#[test]
+fn a_model_state_rpc_replaces_the_state_of_its_target() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    let look = [fixed32_field(1, 0.5), fixed32_field(3, -1.0)].concat();
+    let state = [
+        fixed32_field(4, 0.25),
+        msg(10, &look),
+        scalar(11, 5),
+        scalar(12, 128),
+        // The smooth crouch amount has no contract field.
+        fixed32_field(20, 1.0),
+    ]
+    .concat();
+    let obs = decode_one(&mut decoder, &rpc_body(77, METHOD_MODEL_STATE, &state), 149);
+    assert_eq!(obs.len(), 1);
+    let ObservationBody::ModelState { network, state } = &obs[0].body else {
+        panic!("expected a model state, got {:?}", obs[0].body);
+    };
+    assert_eq!(network.get(), 77);
+    assert_eq!(state.flags.0, Some(5));
+    assert_eq!(state.pose_type.0, Some(128));
+    assert_eq!(state.water_level.0.map(F32::get), Some(0.25));
+    assert_eq!(
+        state.look_dir.0.map(|axes| axes.map(|v| v.map(F32::get))),
+        Some([Some(0.5), Some(0.0), Some(-1.0)])
+    );
+    assert!(
+        !decoder
+            .coverage()
+            .unsupported_fields
+            .contains(&format!("RPCMessage.method{METHOD_MODEL_STATE}"))
+    );
+    // The game leaves out every default, so a player in the air has no fields.
+    let obs = decode_one(&mut decoder, &rpc_body(77, METHOD_MODEL_STATE, &[]), 149);
+    assert!(
+        matches!(&obs[0].body, ObservationBody::ModelState { state, .. } if state.flags.0.is_none())
+    );
+}
+
+#[test]
+fn signal_rpcs_keep_the_signal_and_its_text() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    let mut short = 3_u32.to_le_bytes().to_vec();
+    short.extend_from_slice(&5_u64.to_le_bytes());
+    let gesture = signal_body(9, "wave", 5);
+    for (method, arguments, signal, text) in [
+        (METHOD_SIGNAL_TEXT, signal_body(0, "", 0), 0, None),
+        (METHOD_SIGNAL_TEXT, gesture, 9, Some("wave")),
+        (METHOD_SIGNAL, short, 3, None),
+    ] {
+        let obs = decode_one(&mut decoder, &rpc_body(77, method, &arguments), 149);
+        assert_eq!(obs.len(), 1);
+        let ObservationBody::Signal { network, payload } = &obs[0].body else {
+            panic!("expected a signal, got {:?}", obs[0].body);
+        };
+        assert_eq!(network.get(), 77);
+        assert_eq!(
+            (payload.signal, payload.text.as_deref()),
+            (signal, text),
+            "method {method}"
+        );
+    }
+}
+
+#[test]
+fn damaged_signal_rpcs_are_rejected() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    let whole = signal_body(9, "wave", 5);
+    let mut long = whole.clone();
+    long.push(0);
+    let mut wrong_text = whole.clone();
+    wrong_text[8] = 0xff;
+    let source = "a signal must end with its uint64 source";
+    for (arguments, rule) in [
+        (&whole[..whole.len() - 1], source),
+        (&long[..], source),
+        (&wrong_text[..], "invalid signal text UTF-8"),
+    ] {
+        let body = rpc_body(77, METHOD_SIGNAL_TEXT, arguments);
+        decode_err(&mut decoder, &body, 149, rule);
+    }
+    let no_target = rpc_body(0, METHOD_SIGNAL_TEXT, &whole);
+    decode_err(&mut decoder, &no_target, 149, "invalid network ID");
+}
+
+#[test]
+fn emote_rpcs_tell_start_cancel_and_result() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    let result = EmoteChange::Rps {
+        hand: 2,
+        outcome: 0,
+    };
+    for (method, arguments, expected) in [
+        (
+            METHOD_EMOTE_START,
+            le_words(&[481_751_075]),
+            EmoteChange::Start(481_751_075),
+        ),
+        (METHOD_EMOTE_CANCEL, Vec::new(), EmoteChange::Cancel),
+        (METHOD_RPS_RESULT, le_words(&[0, 2]), result),
+    ] {
+        let obs = decode_one(&mut decoder, &rpc_body(77, method, &arguments), 149);
+        let [one] = &obs[..] else {
+            panic!("expected one observation, got {obs:?}");
+        };
+        let ObservationBody::Emote { network, change } = one.body else {
+            panic!("expected an emote, got {:?}", one.body);
+        };
+        assert_eq!((network.get(), change), (77, expected));
+    }
+    assert_eq!(decoder.coverage().unsupported_fields, [""; 0]);
+    // A game update with other arguments must not stop the whole demo.
+    for (method, arguments) in [
+        (METHOD_EMOTE_START, le_words(&[1, 2])),
+        (METHOD_EMOTE_START, Vec::new()),
+        (METHOD_EMOTE_CANCEL, le_words(&[1])),
+        (METHOD_RPS_RESULT, le_words(&[1])),
+    ] {
+        let body = rpc_body(77, method, &arguments);
+        assert_eq!(decode_one(&mut decoder, &body, 149), []);
+        let name = format!("RPCMessage.method{method}");
+        assert!(decoder.coverage().unsupported_fields.contains(&name));
+    }
 }

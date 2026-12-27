@@ -12,7 +12,7 @@ This document has two parts:
    that turns packets into replay events.
 
 Facepunch does not publish this format. Everything here comes from reverse engineering and tests
-on real recordings. The protobuf field numbers, packet type numbers, and RPC method IDs have no
+on real recordings. The protobuf field numbers, packet type numbers, and RPC method names have no
 official source, and a game update can change them. When that happens, the parser loses the
 affected data until its tables are updated.
 
@@ -49,7 +49,7 @@ end byte        u8          0x00
 | 7 | length-delimited | Vector: position at the recording start | Not used |
 | 8 | length-delimited | Vector: view rotation or direction, only in some recordings | Not used |
 | 9 | length-delimited | Map download URL | Map download |
-| 10 | varint | Recording time, raw | Copied to the manifest as text; not decoded |
+| 10 | varint | Start of the recording: .NET `DateTime.ToBinary()`, UTC | Copied to the manifest as text; `summary` gives it in Unix seconds |
 | 11 | varint | Duration in milliseconds | Required. 0 through 2,700,000 (45 minutes) |
 
 Fields 7, 8, and 12 (length-delimited) and 13 and 14 (varint) are type-checked and ignored. The
@@ -94,7 +94,7 @@ not fatal; see [Step 2](#step-2-decode).
 | 146 | Entity removal | Fixed, 9 bytes | `entity.remove` |
 | 147 | Group token | Fixed, 12 bytes | `group.event` |
 | 148, 159, 160 | Connection token | Fixed, 4 bytes | `token.event` |
-| 149 | RPC | Fixed prefix + protobuf | Inventory updates, ownership stats |
+| 149 | RPC | Fixed prefix + arguments | Inventory updates, ownership stats, model states, emotes, `signal.event` |
 | 150 | Entity position | Fixed, 36 or 44 bytes | Transform updates |
 | 152 | Console command | Length-prefixed text | `chat.message` |
 | 153 | Effect | Protobuf | `fx.event` |
@@ -124,7 +124,7 @@ The game builds entities from a class hierarchy (`BaseNetworkable`, `BaseEntity`
 | --- | --- | --- |
 | 1 | `BaseNetworkable` | Network ID (required), network group, prefab ID |
 | 2 | `BaseEntity` | Position, rotation, entity flags, skin ID |
-| 3 | `BasePlayer` | Steam ID, name, clan, team, held item, inventory, metabolism, model state, player flags, health |
+| 3 | `BasePlayer` | Steam ID, name, clan, team, held item, inventory, metabolism, model state, appearance, player flags, health, looped emote |
 | 5 | `BaseResource` | Resource stage and health |
 | 6 | `BuildingBlock` | Grade, model ID, demolish flag |
 | 10 | `ParentInfo` | Parent entity |
@@ -155,18 +155,79 @@ share its 4-byte body. No source confirms this.
 
 ```text
 u64         target network ID
-u32         method ID (hash of the method name)
-protobuf    arguments
+u32         method ID
+arguments   protobuf, or fixed fields
 ```
+
+The method ID is the first little-endian `u32` of the MD5 of the lower-case method name.
 
 | Method ID | Method | Use |
 | --- | --- | --- |
 | 1,571,447,769 | `UpdateItemContainer` | Container contents; builds player inventory. Only update type 1 is handled |
 | 3,559,537,971 | `UpdateItem` | One item; ownership stats only |
-| 1,779,218,792 | Not known | New `ModelState` of the player in the target field; the arguments are its fields. Used only for approximate terrain |
+| 1,779,218,792 | `OnModelState` | New `ModelState` of the player in the target field; the arguments are its fields. Approximate terrain uses it, too |
+| 2,406,343,387 | `SignalFromServerEx` | Animation signal of the target entity |
+| 1,474,532,722 | `SignalFromServer` | The same without text. The checked recordings do not have it |
+| 2,929,871,358 | `Client_StartGesture` | The player in the target field begins an emote |
+| 2,884,948,651 | `Client_RemoteCancelledGesture` | The emote of that player ends early |
+| 313,155,704 | `OnRPSResult` | A game of rock, paper, scissors ends for that player |
 
 Other methods are skipped and reported. Full inventory and health exist only for the recording
 player; the viewer shows other players as `unknown`.
+
+**Model state.** The server sends the whole model state of a player to everyone near it, each time
+that it changes. A field that is zero is missing. For other players this is the only frequent source:
+two checked recordings have 3 to 4 changes per second for a player that moves. The recorder gets its
+own state back a moment after the tick that reported it, so the parser ignores the RPC for the
+recorder while ticks with a model state arrive.
+
+| Flag | Meaning | Flag | Meaning | Flag | Meaning |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Ducked | 128 | Aiming | 16,384 | Head look |
+| 2 | Jumped | 256 | Prone | 32,768 | Has parachute |
+| 4 | On ground | 512 | Mounted | 65,536 | Blocking |
+| 8 | Sleeping | 1,024 | Relaxed | 131,072 | Ragdolling |
+| 16 | Sprinting | 2,048 | Not used | 262,144 | Catching |
+| 32 | On ladder | 4,096 | Crawling (wounded) | | |
+| 64 | Flying | 8,192 | Loading | | |
+
+`poseType` is the seat pose of a mounted player, or 128 for standing.
+
+**Signals.** The arguments are `[u32 signal][u32 length][UTF-8 text][u64 Steam ID]`. The last field is
+the client that caused the signal, or zero.
+
+| Signal | Name | Target, and when the game sends it |
+| --- | --- | --- |
+| 0 | Attack | The weapon, once per shot: also for each shot of a burst, and once for all pellets of a shotgun. The player for a swing or the use of an item. The weapon in an auto turret has no player |
+| 1 | Alt_Attack | The player |
+| 2 | DryFire | The weapon |
+| 3 | Reload | The weapon, at the start of the reload |
+| 4 | Deploy | The player, when it draws an item |
+| 5 to 9 | Flinch_Head, Flinch_Chest, Flinch_Stomach, Flinch_RearHead, Flinch_RearTorso | The player that is hit |
+| 10 | Throw | The player |
+| 11 | Relax | Not seen in the checked recordings |
+| 12 | Gesture | The player; the text names the gesture: `drop_item`, `pickup_item`, or an eating gesture. One recording has `victory` |
+| 13 | PhysImpact | An object that hits something; the text is the force |
+| 14, 15 | Eat, Startled | Not seen in the checked recordings |
+| 16 | Admire | The player |
+
+**Emotes.** The gesture wheel (wave, clap, surrender, dances) uses its own methods:
+
+- `Client_StartGesture` has one `u32`, the `gestureId` of a `GestureConfig` asset (`game-files.md`, section
+  "Emotes"). It is a stored random number, not a hash of the name. The server looks it up in the same list, and
+  550 starts in 9 recordings have no number that the list lacks.
+- `Client_RemoteCancelledGesture` has no arguments. The server does not send it when an emote ends by itself.
+  An emote that is not a loop then ends after the `duration` of its asset. A loop always ends with a cancel.
+- The server cancels any emote when the player draws another item or dies, and a loop also when the player
+  swims, sleeps, is wounded, mounts a seat, or ducks, unless the asset allows ducking. [I: the client asks for
+  a cancel when the player moves during a dance.] The recording holds only the cancel.
+- `OnRPSResult` has two `i32`: 0 won, 1 lost, 2 draw, and then the hand: 0 rock, 1 paper, 2 scissors. Both players
+  get theirs at the same time, about 2.5 to 5 s before the cancel.
+- `BasePlayer` field 27 (`loopingGesture`) is the `gestureId` of a loop that goes on now, so a player can come into
+  view in the middle of a dance. It says nothing about other emotes. In 7 recordings it never contradicts the methods.
+
+The replay keeps the last emote as the `emote` component. A method of these with arguments of another length is
+reported and skipped.
 
 **Plant list.** Method ID 2,644,606,552 lists every tree and bush of the whole map, not only the
 ones near the recorder. All 21 checked recordings have it in the first 52 ms, with 35,000 to
@@ -212,7 +273,7 @@ be a canonical `i32` and the Steam ID a canonical `u64`. Unparseable chat lines 
 Protobuf `EffectData`. Field 2, the pooled string ID, is required; its name is looked up in
 `crates/core/data/pooled_strings.json` (source not recorded). Other fields carry the effect
 type, origin, normal, scale, target entity, bone, source Steam ID, distance override, and source
-entity. The viewer does not render effects.
+entity. The viewer plays the particles of the prefab from the installed game (see `game-files.md`).
 
 ### 155: Player tick
 
@@ -327,7 +388,7 @@ so the decoder writes `[0.0, 0.0, 0.0]` for it.
 - `entity.patch` with only the changed components in `set` and the removed ones in `clear`. No
   change means no event.
 - `entity.remove` for a removal packet.
-- One event each for chat, effects, convars, flags, sync, tokens, voice, and ownership stats.
+- One event each for chat, effects, convars, flags, sync, signals, tokens, voice, and ownership stats.
 
 Each event gets `tMs` (record time), a gapless `seq` starting at 0, and a `source` (record
 ordinal, offset, raw type, sub-event index).
@@ -340,12 +401,20 @@ Merge rules:
 - **Entities packets are full snapshots.** A component the entity had but the packet omits is
   cleared. On real demos the component set is stable, and what disappears is real (unparent,
   dismount). `transform` is the exception: position packets and ticks also move entities, so an
-  omitted transform keeps its last value.
+  omitted transform keeps its last value. So does an emote (see below).
 - **Position sources are ranked.** The recorder's own tick wins for the recorder; otherwise a
   type 150 position beats the position inside an Entities packet. A change of source or space
   bumps `transform.segment` and sets `discontinuity`, so the viewer does not draw a movement
   across the jump. The first position packet after a spawn is the exception: nothing jumped there.
 - **Pre-spawn updates are buffered** and merged into the spawn when it arrives.
+- **The model state RPC of the recorder** counts only when no tick with a model state came in the last
+  second.
+- **A signal needs its entity.** The event names the player that holds the entity: the entity itself or
+  its parent. A signal for an entity that is not in the world is dropped, and the coverage report
+  counts it.
+- **An emote stays until its cancel.** An Entities packet without field 27 does not clear it, and one with the
+  same number does not change its start. A start for a player who is not in the world is dropped. A trimmed demo
+  repeats the last cancel, because an Entities packet before it can hold the loop.
 - **Links are resolved to keys.** Raw IDs (parent, mounted entity, IO connections) become entity
   keys; when a target spawns later, dependents get a patch.
 - **Inventory RPCs are bound** to the player's main, belt, and wear containers by container UID.
@@ -377,8 +446,8 @@ and panics become errors.
 
 - A demo contains only what the server sent to the recording player.
 - Health and inventory are known only for the recorder.
-- Voice audio is not decoded, and effects are not rendered.
-- Unverified against a game source: entity and message field numbers, RPC method IDs, packet
+- Voice audio is not decoded.
+- Unverified against a game source: entity and message field numbers, RPC argument layouts, packet
   types 159 and 160, and the manifest's `schemaRevision`.
 
 ## Code map

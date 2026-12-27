@@ -1,5 +1,8 @@
-/** Order in which waiting models are fetched. Lower values go first. */
-export const LOAD_PRIORITY = { shown: 0, decor: 1, ahead: 2, common: 3 } as const;
+/** Order in which waiting models are fetched. Lower values go first. Players go before
+ * everything else, because they are what people look at, and then the walls and floors
+ * that they stand on. `details` are textures that only refine what already shows: a
+ * monument that is still missing comes before them. */
+export const LOAD_PRIORITY = { people: 0, walls: 1, peopleDetails: 2, shown: 3, decor: 4, details: 5, ahead: 6, common: 7 } as const;
 export type LoadPriority = (typeof LOAD_PRIORITY)[keyof typeof LOAD_PRIORITY];
 
 interface Waiting { key: string; priority: LoadPriority; start: () => void }

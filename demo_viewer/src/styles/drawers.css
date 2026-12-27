@@ -1,0 +1,39 @@
+/* ---------------------- drawers ---------------------- */
+
+.events-panel { flex: 0 1 auto; min-height: 0; gap: 8px; padding: 0 12px; }
+.events-panel > * { flex: none; }
+.events-panel > .event-list { flex: 1; }
+.note { font-size: 12px; color: var(--text-dim); padding: 4px 0; overflow-wrap: anywhere; }
+
+.events-more { padding: 2px 0 6px; border-bottom: 1px solid var(--line-soft); }
+.events-more h3 { margin: 6px 0; font-size: 11px; }
+.event-exports { display: flex; gap: 8px; }
+.event-exports .btn { flex: 1 1 auto; height: 28px; }
+
+.event-list { position: relative; display: flex; flex-direction: column; min-height: 120px; }
+.event-log { position: relative; flex: 1; border-top: 1px solid var(--line-soft); min-height: 0; margin-right: -8px; padding-right: 4px; overflow-y: auto; overflow-anchor: none; }
+.event { display: flex; align-items: flex-start; }
+.event:hover { background: var(--hover); }
+.event-time { flex: none; width: 54px; min-height: 25px; padding-top: 4px; line-height: 21px; font-family: var(--mono); font-size: 12px; text-align: left; color: var(--text-dim); }
+.event-time:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.event-main { flex: 1; min-width: 0; min-height: 25px; padding: 3px 54px 3px 0; overflow: hidden; line-height: 19px; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+.event-main b { font-weight: 600; color: var(--text); }
+.event.chat .event-main { padding-right: 4px; overflow-wrap: anywhere; white-space: normal; color: var(--text); }
+.event .clan-swatch { margin-right: 8px; vertical-align: -1px; }
+/* The own marks have two buttons at the end, so the line comes without its time. */
+.event.mark .event-main { padding-right: 4px; }
+.event.mark .icon-btn { flex: none; color: var(--text-dimmer); }
+.event.mark .icon-btn:hover { color: var(--text); }
+.event.mark .icon-btn svg { display: block; margin: auto; }
+.event.mark > .own-name { flex: 1; width: 0; height: 24px; margin-right: 4px; padding: 0 5px; }
+.marks-foot { display: flex; align-items: center; justify-content: space-between; height: 28px; font-size: 12px; color: var(--text-dim); border-top: 1px solid var(--line-soft); }
+/* The line takes no room, so no row moves when it goes on. Rows after it are still to come. */
+.now-line { position: relative; height: 0; }
+.now-line::before { content: ""; position: absolute; z-index: 1; top: -1px; left: 0; right: 0; height: 1px; background: var(--fill); pointer-events: none; }
+.now-line span { position: absolute; z-index: 1; top: -9px; right: 0; padding: 0 0 0 6px; font-family: var(--mono); font-size: 12px; line-height: 16px; color: var(--fill); background: #0d0f12; pointer-events: none; }
+.now-line.plain::before,
+.now-line.plain span,
+.now-line.short span { display: none; }
+.now-line ~ .event > * { opacity: 0.55; }
+.now-line ~ .event:hover > * { opacity: 1; }
+.back-to-now { position: absolute; left: 50%; bottom: 8px; height: 28px; transform: translateX(-50%); }

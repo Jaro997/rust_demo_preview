@@ -99,6 +99,15 @@ pub(crate) struct SyncPayload {
     pub(crate) secondary_id: Option<u64>,
 }
 
+/// Animation signal payload.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SignalPayload {
+    /// Number of the signal in the `BaseEntity.Signal` enum of the game.
+    pub(crate) signal: u32,
+    /// Argument text; `None` when the game sends an empty one.
+    pub(crate) text: Option<String>,
+}
+
 /// Group token payload.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GroupPayload {
@@ -172,6 +181,22 @@ pub(crate) struct EntityUpdate {
     pub(crate) inventory_update: Option<InventoryUpdate>,
 }
 
+/// What an RPC says about the emote of a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmoteChange {
+    /// The emote with this gesture ID starts.
+    Start(u32),
+    /// The game stops the emote.
+    Cancel,
+    /// A game of rock, paper, scissors ends.
+    Rps {
+        /// What this player showed.
+        hand: i32,
+        /// How it ended for this player.
+        outcome: i32,
+    },
+}
+
 /// One decoded observation body; each variant is one real combination.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ObservationBody {
@@ -190,6 +215,27 @@ pub(crate) enum ObservationBody {
         network: NonZeroU64,
         /// Position sample.
         sample: PositionPayload,
+    },
+    /// New model state of one player.
+    ModelState {
+        /// Network id of the player, never zero.
+        network: NonZeroU64,
+        /// Complete model state; it replaces the known one.
+        state: ModelStateComponent,
+    },
+    /// An emote of a player starts, ends, or has a result.
+    Emote {
+        /// Network id of the player, never zero.
+        network: NonZeroU64,
+        /// What happens.
+        change: EmoteChange,
+    },
+    /// Animation signal of an entity.
+    Signal {
+        /// Target network id, never zero.
+        network: NonZeroU64,
+        /// Signal arguments.
+        payload: SignalPayload,
     },
     /// Recorder movement tick.
     Tick(TickPayload),

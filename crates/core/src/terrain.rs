@@ -7,9 +7,11 @@
 mod approx;
 mod bake;
 mod decor;
+mod ground;
 mod map_file;
 mod map_identity;
 mod map_key;
+mod map_path;
 mod palette;
 mod png;
 mod surface;
@@ -18,8 +20,11 @@ pub use crate::contract::{DecorPlacement, TerrainMetadata};
 pub use approx::{
     APPROXIMATE_TERRAIN_MARK, GroundSurvey, approximate_map, approximate_map_from_bytes,
 };
-pub use bake::prepare;
+pub use bake::{map_picture, prepare};
 pub use decor::{decor_prefab_ids, is_decor_prefab};
+#[cfg(test)]
+pub(crate) use ground::ground_sample;
+pub(crate) use ground::{check_ground, pack_differences};
 pub use map_file::MapError;
 pub use map_identity::{MapIdentity, read_map_identity};
 pub use map_key::map_key;
@@ -44,6 +49,9 @@ pub struct Terrain {
     pub surface: Vec<u8>,
     /// Surface width and height in pixels.
     pub surface_size: (u32, u32),
+    /// Packed ground part: finer heights, what the ground is made of, water,
+    /// and roads. `docs/map-format.md` ("Ground part") describes the layout.
+    pub ground: Option<Vec<u8>>,
     /// Bake warnings.
     pub warnings: Vec<String>,
 }
@@ -85,6 +93,34 @@ pub(crate) mod test_helpers {
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<u8>>();
         out.extend(blob(2, &[blob(1, b"height"), blob(2, &height)].concat()));
+        out
+    }
+
+    /// Width in metres of every [`path_message`].
+    pub(crate) const PATH_WIDTH: f32 = 10.0;
+
+    /// One path message as the game writes it, without zero values.
+    pub(crate) fn path_message(
+        name: &str,
+        topology: u32,
+        tier: u32,
+        nodes: &[[f32; 3]],
+    ) -> Vec<u8> {
+        let mut out = blob(1, name.as_bytes());
+        out.push(5 << 3 | 5);
+        out.extend(PATH_WIDTH.to_le_bytes());
+        out.push(14 << 3);
+        out.extend(encode_varint(u64::from(topology)));
+        for node in nodes {
+            let mut vector = Vec::new();
+            for (axis, value) in (1_u8..).zip(node).filter(|(_, value)| **value != 0.0) {
+                vector.push(axis << 3 | 5);
+                vector.extend(value.to_le_bytes());
+            }
+            out.extend(blob(15, &vector));
+        }
+        out.extend(encode_varint(16 << 3));
+        out.extend(encode_varint(u64::from(tier)));
         out
     }
 

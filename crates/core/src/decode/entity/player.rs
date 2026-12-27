@@ -4,19 +4,23 @@
 //! flag mask. It carries at most one of each singular field: inventory, metabolism,
 //! and model state are sub-messages. A present sub-message is stored even when all of
 //! its fields are empty, and `decode_entities` reports which sub-messages arrived.
+//!
+//! | Message | Decoded fields |
+//! | --- | --- |
+//! | `PlayerAppearance` (`BasePlayer` field 38) | 1 `packed` (`uint64`), 2 `cosmetics` (repeated `uint32`), 3 `packedExtra` (`uint32`) |
 
 use super::super::diagnostics::{DecoderSession, GapKind};
 use super::super::fields::{
-    SeenFields, Supplied, read_f32r, read_health, read_int32_field, read_text, read_uint32_field,
-    read_uint64_field, read_vector3,
+    SeenFields, Supplied, check_collection_len, read_f32r, read_health, read_int32_field,
+    read_text, read_uint32_field, read_uint64_field, read_vector3,
 };
 use super::super::observation::StatPayload;
 use super::super::partial::{PartialFlags, PartialInventory, PartialMetabolism};
 use super::item::decode_player_inventory;
 use crate::contract::{
-    AffiliationComponent, EquipmentComponent, F32, HeldItemComponent, I64Str, ItemUid,
-    MiscComponent, ModelStateComponent, PlayerComponent, ProgressionComponent, Req, SteamId,
-    U64Str,
+    AffiliationComponent, EmoteComponent, EquipmentComponent, F32, HeldItemComponent, I64Str,
+    ItemUid, MiscComponent, ModelStateComponent, PlayerAppearance, PlayerComponent,
+    ProgressionComponent, Req, SteamId, U64Str,
 };
 use crate::wire::{WireError, WireReader, WireType};
 
@@ -113,6 +117,7 @@ pub(super) struct BasePlayerOutput {
     pub(super) equipment: EquipmentComponent,
     pub(super) progression: ProgressionComponent,
     pub(super) misc: MiscComponent,
+    pub(super) emote: Option<EmoteComponent>,
     pub(super) flags: PartialFlags,
     /// Supplied health. `Null` is the positive-infinity sentinel (unknown).
     pub(super) health: Supplied<F32>,
@@ -174,6 +179,42 @@ pub(crate) fn decode_model_state(
     })
 }
 
+/// Read the appearance of a player. The game leaves out a zero field, so an
+/// absent number is zero.
+fn decode_appearance(
+    diagnostics: &mut DecoderSession,
+    reader: &mut WireReader<'_>,
+) -> Result<PlayerAppearance, WireError> {
+    let mut packed: Option<u64> = None;
+    let mut extra: Option<u32> = None;
+    let mut cosmetics: Vec<u32> = Vec::new();
+    let mut seen = SeenFields::default();
+    while let Some((field, wire)) = reader.read_key()? {
+        match field {
+            1 => read_uint64_field(reader, field, wire, &mut seen, &mut packed)?,
+            2 if wire == WireType::LengthDelimited => {
+                let mut child = reader.submessage(false)?;
+                while child.remaining() > 0 {
+                    check_collection_len(&child, cosmetics.len(), "PlayerAppearance.cosmetics")?;
+                    cosmetics.push(child.read_uint32()?);
+                }
+            }
+            2 => {
+                reader.expect_wire(field, wire, WireType::Varint)?;
+                check_collection_len(reader, cosmetics.len(), "PlayerAppearance.cosmetics")?;
+                cosmetics.push(reader.read_uint32()?);
+            }
+            3 => read_uint32_field(reader, field, wire, &mut seen, &mut extra)?,
+            _ => diagnostics.skip_unsupported_field(reader, "PlayerAppearance", field, wire)?,
+        }
+    }
+    Ok(PlayerAppearance {
+        packed: U64Str(packed.unwrap_or(0)),
+        extra: extra.unwrap_or(0),
+        cosmetics,
+    })
+}
+
 pub(super) fn decode_base_player(
     diagnostics: &mut DecoderSession,
     reader: &mut WireReader<'_>,
@@ -212,6 +253,12 @@ pub(super) fn decode_base_player(
                 let mut child = reader.submessage(false)?;
                 fields.model_state = Some(decode_model_state(diagnostics, &mut child)?);
             }
+            38 => {
+                reader.expect_wire(field, wire, WireType::LengthDelimited)?;
+                seen.check(field, reader)?;
+                let mut child = reader.submessage(false)?;
+                fields.appearance = Some(decode_appearance(diagnostics, &mut child)?);
+            }
             29 => {
                 reader.expect_wire(field, wire, WireType::LengthDelimited)?;
                 seen.check(field, reader)?;
@@ -232,6 +279,7 @@ pub(super) fn decode_base_player(
             }
             2 => read_uint64_field(reader, field, wire, &mut seen, &mut fields.steam)?,
             7 => read_int32_field(reader, field, wire, &mut seen, &mut fields.flags)?,
+            27 => read_uint32_field(reader, field, wire, &mut seen, &mut fields.looping_gesture)?,
             8 => read_uint64_field(reader, field, wire, &mut seen, &mut fields.held)?,
             22 => read_uint64_field(reader, field, wire, &mut seen, &mut fields.mounted)?,
             23 => read_uint64_field(reader, field, wire, &mut seen, &mut fields.team)?,
@@ -243,7 +291,7 @@ pub(super) fn decode_base_player(
             _ => diagnostics.skip_unsupported_field(reader, "BasePlayer", field, wire)?,
         }
     }
-    Ok(finish_base_player(fields))
+    Ok(finish_base_player(fields, t_ms))
 }
 
 #[derive(Default)]
@@ -265,9 +313,11 @@ struct BasePlayerFields {
     shelter: Option<i32>,
     bbs: Option<i32>,
     mortar: Option<F32>,
+    appearance: Option<PlayerAppearance>,
+    looping_gesture: Option<u32>,
 }
 
-fn finish_base_player(fields: BasePlayerFields) -> BasePlayerOutput {
+fn finish_base_player(fields: BasePlayerFields, t_ms: u64) -> BasePlayerOutput {
     BasePlayerOutput {
         inventory: fields.inventory.map(Box::new),
         metabolism: fields.metabolism,
@@ -275,6 +325,7 @@ fn finish_base_player(fields: BasePlayerFields) -> BasePlayerOutput {
         player: PlayerComponent {
             steam_id: Req(fields.steam.map(SteamId)),
             name: Req(fields.name),
+            appearance: fields.appearance,
         },
         affiliation: AffiliationComponent {
             clan_id: Req(fields.clan.map(|clan| I64Str(clan.cast_signed()))),
@@ -294,6 +345,15 @@ fn finish_base_player(fields: BasePlayerFields) -> BasePlayerOutput {
             shelter_count: Req(fields.shelter),
             bbs_count: Req(fields.bbs),
         },
+        // The packet does not say when the emote began.
+        emote: fields
+            .looping_gesture
+            .filter(|id| *id != 0)
+            .map(|id| EmoteComponent {
+                id,
+                start_ms: t_ms,
+                rps: None,
+            }),
         misc: MiscComponent {
             mortar_cooldown: Req(fields.mortar),
         },

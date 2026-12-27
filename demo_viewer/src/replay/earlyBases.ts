@@ -3,6 +3,7 @@
 // first seconds, so a base appears in pieces although all of it existed. The
 // page may show such an object before its row arrives.
 
+import { changesEntity } from './reducer.ts';
 import type { EventReader } from './source.ts';
 import type { EarlyEntity, ReplayEvent, SpawnEvent, TimelineEntryIndex } from './types.ts';
 
@@ -30,7 +31,7 @@ export class EarlyBaseFinder implements EventReader {
   done = false;
 
   read(event: ReplayEvent): void {
-    if (this.done || !('entity' in event)) return;
+    if (this.done || !changesEntity(event)) return;
     if (this.first < 0) this.first = event.tMs;
     this.reach(event.tMs);
     if (this.done) return;

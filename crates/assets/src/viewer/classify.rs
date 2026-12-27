@@ -80,7 +80,14 @@ pub(super) const DEPLOYABLE_PREFIXES: &[&str] = &[
 ];
 
 /// Lowercase prefab path parts that hold no visible model.
-const NON_MODEL_PARTS: &[&str] = &["/effects/", "/fx/", "/sound/"];
+const NON_MODEL_PARTS: &[&str] = &[
+    "/effects/",
+    "/fx/",
+    "/sound/",
+    // The spot to hit on an ore, and the end of a zipline, show an effect at most.
+    "/orebonus/",
+    "/ziplinearrivalpoint",
+];
 
 /// True when a prefab name carries an item/model suffix that is never rendered.
 fn has_model_suffix(name: &str) -> bool {

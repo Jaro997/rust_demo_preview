@@ -1,0 +1,150 @@
+/* ---------------------- settings ---------------------- */
+
+/* Head, search, tabs, help, and footer keep their places. Only the rows scroll. */
+.settings-panel { flex: 0 1 690px; }
+.settings-panel.is-long { flex-basis: auto; }
+.settings-panel > * { flex: none; }
+.settings-panel > .panel-head { padding: 0 12px; }
+
+.settings-search { position: relative; display: flex; align-items: center; margin: 6px 12px 0; }
+.settings-search > input[type="text"] { padding-right: 34px; }
+.settings-search > .icon-btn { position: absolute; right: 4px; }
+
+.settings-tabs { display: flex; justify-content: space-between; margin: 6px 12px 0; }
+.settings-tabs > button { height: 28px; font-weight: 600; color: var(--text-dim); border-bottom: 2px solid transparent; }
+.settings-tabs > button:hover { color: var(--text); }
+.settings-tabs > button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--fill); }
+
+.settings-panel > .settings-rows { flex: 1 1 0; min-height: 0; border: solid var(--line-soft); border-width: 1px 0; }
+.settings-panel.is-long > .settings-rows { flex: 1 1 auto; }
+.settings-rows > .drawer-scroll { height: 100%; padding: 6px 0; overflow-y: auto; scrollbar-gutter: stable; }
+.settings-rows h3 { display: flex; align-items: flex-end; height: 28px; margin: 4px 0 0; padding: 0 12px 4px; }
+.settings-rows h3:first-child { margin-top: 0; }
+
+.settings-note { padding: 6px 12px; font-size: 12px; color: var(--text-dim); }
+.settings-note.is-number { padding: 2px 12px 0; font-family: var(--mono); white-space: pre; }
+.settings-links { display: flex; justify-content: space-between; padding: 10px 4px 0 12px; }
+.settings-links kbd { margin-left: 7px; }
+.btn.settings-reset-all { display: block; margin: 12px 12px 6px; }
+
+.settings-help { height: 58px; padding: 5px 12px 0; overflow: hidden; font-size: 12px; line-height: 16px; }
+.settings-help .link { line-height: 16px; }
+.settings-facts { color: var(--text-dimmer); }
+.settings-footer { display: grid; grid-template-columns: 1fr auto 1fr; height: 28px; padding: 0 6px; border-top: 1px solid var(--line-soft); }
+.settings-footer > button { justify-self: center; padding: 0 6px; font-size: 12px; color: var(--text-dim); }
+.settings-footer > button:first-child { justify-self: start; }
+.settings-footer > button:nth-child(3) { justify-self: end; }
+.settings-footer > button:hover:not(:disabled),
+.settings-footer > button[aria-pressed="true"] { color: var(--text); }
+.settings-footer > button[aria-pressed="true"] { text-decoration: underline; text-underline-offset: 4px; }
+.settings-footer > button:disabled { opacity: 0.45; }
+
+.settings-rows + .settings-footer { border-top: none; }
+
+/* One row: the label with the way back, and the control. All controls have the same two
+   edges, and the right one is that of the search field. */
+.setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 196px;
+  column-gap: 8px;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 4px 0 12px;
+}
+.setting.active { background: var(--hover); }
+.setting.is-idle > :not(.setting-back),
+.setting.is-faded > * { opacity: 0.5; }
+.setting :focus-visible { outline-offset: -1px; }
+
+.setting-label { display: flex; align-items: center; gap: 7px; grid-area: 1 / 1; white-space: nowrap; }
+.setting-control { display: flex; align-items: center; gap: 6px; min-width: 0; }
+
+.setting-switch { grid-area: 1 / 1 / 2 / 3; display: flex; align-items: center; justify-content: space-between; height: 28px; text-align: left; }
+.setting-box { position: relative; width: 15px; height: 15px; border: 1px solid var(--line); }
+.setting-switch:hover .setting-box { border-color: var(--fill); }
+[aria-checked="true"] > .setting-box { background: var(--fill); border-color: var(--fill); }
+[aria-checked="true"] > .setting-box::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+/* The thin line marks the standard. The thumb is 12 px wide and stays inside the track. */
+.setting-slider { position: relative; flex: 1; min-width: 0; display: flex; }
+.setting-base {
+  position: absolute;
+  left: calc(6px + var(--base) * (100% - 12px));
+  top: 5px;
+  width: 1px;
+  height: 8px;
+  background: var(--text-dim);
+  pointer-events: none;
+}
+.setting-slider > input { width: 100%; }
+.setting-mute { flex: none; display: flex; align-items: center; width: 18px; height: 24px; color: var(--text-dim); }
+.setting-mute:hover { color: var(--text); }
+.setting-mute[aria-pressed="false"] { color: var(--text); }
+
+/* The number ends at the edge of the controls, so its frame stands around it. */
+input[type="text"].setting-value {
+  flex: none;
+  width: 58px;
+  height: 18px;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: right;
+  background: none;
+  border: none;
+  outline-offset: 2px;
+}
+.setting:hover input[type="text"].setting-value { outline: 1px solid var(--line-soft); }
+.setting input[type="text"].setting-value:focus { outline: 1px solid var(--fill); }
+
+/* Over the row of a switch, which is one button. */
+.setting-back { grid-area: 1 / 1; z-index: 1; justify-self: end; width: 20px; height: 22px; color: var(--text-dim); }
+.setting-back:hover { color: var(--text); background: var(--hover); }
+
+.setting-levels { display: flex; height: 22px; font-size: 12px; border: 1px solid var(--line-soft); }
+.setting-levels > button { flex: 1 1 auto; min-width: 0; padding: 0 4px; color: var(--text-dim); white-space: nowrap; }
+.setting-levels > button + button { border-left: 1px solid var(--line-soft); }
+.setting-levels > button:hover { color: var(--text); background: var(--hover); }
+.setting-levels > button[aria-checked="true"] { font-weight: 600; color: var(--ink); background: var(--fill); }
+
+.is-wide { grid-template-rows: 28px 28px; }
+.setting-state { justify-self: end; font-size: 12px; color: var(--text-dimmer); }
+.is-wide > .setting-levels { grid-column: 1 / -1; height: 24px; font-size: 13px; }
+
+/* While a slider with a preview moves, only its row stays before the picture. */
+.see-change .left-column,
+.see-change .right-column,
+.see-change .corner-buttons { visibility: hidden; }
+.setting.is-dragged { visibility: visible; background: var(--panel); outline: 1px solid var(--line-soft); outline-offset: -1px; }
+
+/* The tab about the demo. */
+.fact { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; width: 100%; padding: 4px 4px 4px 12px; text-align: left; }
+.fact:hover { background: var(--hover); }
+.fact-name { color: var(--text-dim); }
+.fact-value { overflow-wrap: anywhere; }
+.fact-value.is-word { word-break: break-all; }
+.demo-files,
+.demo-links { display: flex; align-items: center; justify-content: space-between; padding: 10px 4px 6px 12px; }
+.demo-note { padding: 3px 4px 3px 12px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
+.settings-rows .group > summary { padding-left: 12px; }
+
+@media (max-width: 1239px) {
+  .setting { grid-template-columns: minmax(0, 1fr) 168px; column-gap: 6px; }
+  .settings-tabs { margin: 6px 8px 0; }
+  .settings-tabs > button { padding: 0 4px; font-size: 11px; }
+  .fact { grid-template-columns: 90px minmax(0, 1fr); }
+}
+@media (max-height: 699px) {
+  .settings-help { height: 40px; padding-top: 4px; }
+  .settings-facts { display: none; }
+}

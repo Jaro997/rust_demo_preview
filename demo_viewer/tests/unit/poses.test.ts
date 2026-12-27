@@ -200,3 +200,48 @@ test('interpolated endpoint rotations count as known', () => {
   const pose = resolvePoses(sample, () => {}).get('1:0')!;
   assert.equal(pose.rotationKnown, true);
 });
+
+test('a player on something that has not arrived has no place, other objects keep theirs', () => {
+  const rider = entity('1:0', player, [0.3, 0.6, 10]);
+  rider.components.player = { steamId: '76561190000000001', name: 'Rider' };
+  rider.components.transform!.space = 'unverified';
+  rider.components.parent = { networkId: '900', entity: null, bone: null };
+  const tool = structuredClone(rider);
+  tool.entity = '2:0';
+  delete tool.components.player;
+  const walker = structuredClone(rider);
+  walker.entity = '3:0';
+  walker.components.parent!.networkId = '0';
+  const poses = resolvePoses(snapshot([rider, tool, walker]), () => {});
+  assert.deepEqual([...poses.keys()], ['2:0', '3:0']);
+});
+
+test('the view of a player who sits on a boat does not turn with the boat a second time', () => {
+  const boat = entity('1:0', wall, [10, 0, 0]);
+  boat.components.transform!.rotation = [0, 90, 0];
+  const driver = entity('2:0', player, [0, 0, 2]);
+  driver.components.player = { steamId: '76561190000000001', name: 'Driver' };
+  driver.components.transform!.space = 'unverified';
+  driver.components.transform!.rotation = [0, 80, 0];
+  driver.components.parent = { networkId: '1', entity: '1:0', bone: null };
+  const ahead = (): THREE.Vector3 => new THREE.Vector3().setFromMatrixColumn(resolvePoses(snapshot([boat, driver]), () => {}).get('2:0')!.matrix, 2);
+  const along = (degrees: number): THREE.Vector3 => new THREE.Vector3(0, 0, 1).applyQuaternion(nativeQuaternion([0, degrees, 0]));
+  assert.ok(ahead().distanceTo(along(170)) < 1e-6, 'whoever stands turns with the deck');
+  driver.components.equipment = { mountedId: '9', mountedEntity: '9:0', underwear: null, respawnId: null };
+  assert.ok(ahead().distanceTo(along(80)) < 1e-6);
+});
+
+test('bodies around the eyes of the player view hide and come back', async () => {
+  const world = new WorldObjects(new THREE.Group(), catalog, new Assets());
+  world.setSnapshot(snapshot([entity('1:0', player, [0, 0, 0]), entity('2:0', player, [-0.5, 0, 0]), entity('3:0', player, [-3, 0, 0])]));
+  await tick();
+  const seen = (x: number): string | null => world.pickPlayer(new THREE.Ray(new THREE.Vector3(x, 1, 5), new THREE.Vector3(0, 0, -1)), 0);
+  world.setConcealed('1:0');
+  assert.equal(seen(0.5), '2:0');
+  assert.equal(world.clearAround([0, 1.5, 0]), true);
+  assert.equal(seen(0.5), null);
+  assert.equal(seen(3), '3:0', 'a body farther away stays');
+  assert.equal(world.clearAround([-0.3, 1.5, 0]), false, 'at the limit nothing flickers');
+  assert.equal(world.clearAround(null), true);
+  assert.equal(seen(0.5), '2:0');
+});

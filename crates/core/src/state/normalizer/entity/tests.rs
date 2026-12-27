@@ -189,6 +189,7 @@ fn a_name_only_player_spawns_with_a_null_id_and_binds_later() {
     named.player = Some(Box::new(PlayerComponent {
         steam_id: Req::null(),
         name: Req(Some("Nameless".to_owned())),
+        appearance: None,
     }));
     normalizer
         .observe(entity_observation(0, 1, named), &mut sink)
@@ -205,6 +206,7 @@ fn a_name_only_player_spawns_with_a_null_id_and_binds_later() {
         player: Some(Box::new(PlayerComponent {
             steam_id: Req(Some(SteamId(steam))),
             name: Req::null(),
+            appearance: None,
         })),
         ..PartialComponents::default()
     };
@@ -300,6 +302,7 @@ fn known_player(steam: u64) -> PartialComponents {
         player: Some(Box::new(PlayerComponent {
             steam_id: Req(Some(SteamId(steam))),
             name: Req(Some("Known".to_owned())),
+            appearance: None,
         })),
         affiliation: Some(Box::new(AffiliationComponent {
             clan_id: Req(Some(crate::contract::I64Str(77))),
@@ -324,6 +327,7 @@ fn empty_identity() -> PartialComponents {
         player: Some(Box::new(PlayerComponent {
             steam_id: Req::null(),
             name: Req::null(),
+            appearance: None,
         })),
         affiliation: Some(Box::new(AffiliationComponent {
             clan_id: Req::null(),

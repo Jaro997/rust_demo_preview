@@ -15,14 +15,26 @@ fn placement(prefab_id: u32) -> PrefabPlacement {
 }
 
 #[test]
-fn decor_selection_keeps_listed() {
-    let decor_id = DECOR_PREFAB_IDS[0];
-    let placements = vec![placement(decor_id), placement(12345)];
+fn decor_selection_drops_what_nobody_can_see_and_sorts_by_importance() {
+    let rock = DECOR_PREFAB_IDS[0];
+    // `assets/bundled/prefabs/autospawn/decor/riversound/river-sound-emitter.prefab`
+    let sound = 193_278_483;
+    // A harbour, which the pinned catalog lacks.
+    let monument = 3_348_191_966;
+    let door = *props().iter().min().expect("props in the catalog");
+    let placements = [door, sound, monument, rock, monument].map(placement);
     let mut warnings = Vec::new();
     let selected = select_decor(&placements, &mut warnings);
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].prefab_id, decor_id);
+    let ids: Vec<u32> = selected.iter().map(|item| item.prefab_id).collect();
+    assert_eq!(ids, [rock, monument, monument, door]);
     assert_eq!(warnings.len(), 0);
+}
+
+#[test]
+fn props_are_neither_monuments_nor_landscape() {
+    let props = props();
+    assert!(props.len() > 1000);
+    assert!(DECOR_PREFAB_IDS.iter().all(|id| !props.contains(id)));
 }
 
 #[test]
@@ -30,6 +42,12 @@ fn decor_ids_are_sorted_for_binary_search() {
     assert!(
         DECOR_PREFAB_IDS.windows(2).all(|pair| pair[0] < pair[1]),
         "the decor ids are strictly increasing"
+    );
+    assert!(
+        INVISIBLE_PREFAB_IDS
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]),
+        "the invisible ids are strictly increasing"
     );
 }
 

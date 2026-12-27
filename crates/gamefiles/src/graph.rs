@@ -48,6 +48,8 @@ struct Links {
 
 /// One Unity object.
 struct Object {
+    /// Its Unity file id.
+    id: i64,
     class: usize,
     /// The game object of a component.
     owner: Option<usize>,
@@ -101,6 +103,7 @@ impl<'a> Graph<'a> {
             .map(|index| {
                 let at = objects.record(index, OBJECT_BYTES)?;
                 Some(Object {
+                    id: i64_at(data, at)?,
                     class: index_at(data, at + 20)?,
                     owner: object_index(at + 28)?,
                     parent: object_index(at + 32)?,
@@ -135,6 +138,11 @@ impl<'a> Graph<'a> {
     /// Number of objects.
     pub(crate) fn len(&self) -> usize {
         self.objects.len()
+    }
+
+    /// Unity file id of an object, by which other files refer to it.
+    pub(crate) fn id(&self, object: usize) -> i64 {
+        self.objects.get(object).map_or(0, |object| object.id)
     }
 
     /// Unity class name of an object.
@@ -225,6 +233,31 @@ impl<'a> Graph<'a> {
         self.objects.get(object).map_or(Value::Null, |object| {
             self.child(object.first_node, object.nodes, key)
         })
+    }
+
+    /// The names and values of all fields of an object.
+    pub(crate) fn fields(&self, object: usize) -> impl Iterator<Item = (&'a str, Value)> + '_ {
+        let nodes = self.objects.get(object);
+        let (first, count) = nodes.map_or((0, 0), |object| (object.first_node, object.nodes));
+        self.entries(Value::Map(first, count))
+    }
+
+    /// The names and values of all members of a structure.
+    pub(crate) fn entries(&self, value: Value) -> impl Iterator<Item = (&'a str, Value)> + '_ {
+        let (first, count) = match value {
+            Value::Map(first, count) => (first, count.min(self.keys.count)),
+            _ => (0, 0),
+        };
+        (0..count).map_while(move |index| {
+            let node = first.checked_add(index)?;
+            let key = index_at(self.data, self.keys.record(node, 4)?)?;
+            Some((self.text(key), self.node(node)))
+        })
+    }
+
+    /// Names of the fields of an object.
+    pub(crate) fn keys(&self, object: usize) -> impl Iterator<Item = &'a str> + '_ {
+        self.fields(object).map(|(key, _)| key)
     }
 
     /// A member of a structure.

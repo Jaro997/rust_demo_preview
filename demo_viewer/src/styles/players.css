@@ -1,0 +1,78 @@
+/* ---------------------- player list ---------------------- */
+
+.player-list { gap: 6px; padding: 0 0 8px 12px; }
+.player-list > .panel-head,
+.player-list > .search,
+.player-list > .list-options { flex: none; margin-right: 12px; }
+.player-list .search { position: relative; }
+.search-key { position: absolute; right: 9px; top: 1px; font: 11px/30px var(--mono); color: var(--text-dimmer); }
+.list-options { display: flex; align-items: center; justify-content: space-between; white-space: nowrap; }
+.list-options .check { gap: 6px; }
+.player-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; margin-left: -12px; }
+
+.more-btn { position: relative; flex: none; height: 24px; padding: 0 6px; font-size: 12px; color: var(--text-dim); border: solid transparent; border-width: 2px 0; }
+.more-btn:hover { color: var(--text); background: var(--hover); }
+.more-btn.on { color: var(--text); border-bottom-color: var(--fill); }
+/* Something is left out of the list. */
+.more-btn.marked::after { content: ""; position: absolute; top: 2px; right: 0; width: 5px; height: 5px; background: var(--fill); }
+
+.group-title,
+.player-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 26px;
+  padding: 0 4px 0 10px;
+  border-left: 2px solid transparent;
+  text-align: left;
+}
+.group-title { height: 28px; font-size: 12px; font-weight: 700; color: var(--text-dim); }
+.group-title::before { content: ""; flex: none; border: solid transparent; border-width: 4px 0 4px 5px; border-left-color: currentcolor; }
+.group-title[aria-expanded="true"]::before { transform: rotate(90deg); }
+.group-title:hover { color: var(--text); }
+.group-title .name,
+.player-name .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-title.watched,
+.player-name.watched { border-left-color: var(--fill); }
+.player-name:hover { background: var(--hover); }
+.player-name.selected { background: rgba(239, 236, 227, 0.14); }
+.player-name .name { flex: 1; }
+.player-name.away { color: var(--text-dimmer); }
+.player-name.away .clan-swatch { opacity: 0.4; }
+.player-group > .note { padding: 0 12px 4px; font-size: 12px; color: var(--text-dimmer); }
+.player-list .muted { padding: 6px 12px; }
+.found-id { display: block; font: 11px/14px var(--mono); color: var(--text-dim); }
+.player-group > .own-name { width: calc(100% - 20px); height: 26px; margin: 1px 8px 1px 12px; }
+
+.clan-swatch { flex: none; display: inline-block; width: 10px; height: 10px; }
+.rec,
+.state { flex: none; font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.state.hurt { color: var(--hurt); }
+/* The dot and the icon keep their places, so no name moves because of them. */
+.shoots { flex: none; width: 6px; height: 6px; }
+.shoots.on { background: var(--fill); }
+.held-item { flex: none; width: 22px; height: 22px; }
+.held-item .item-icon { display: block; width: 100%; height: 100%; object-fit: contain; }
+/* Most guns are nearly black, like the panels. */
+.held-item .item-icon,
+.slot-box .item-icon { filter: brightness(1.8); }
+
+/* The table of all players. The heads and the rows have the same columns, and the room of
+   the scroll bar is always there, so both stay in line. */
+.table-line { display: grid; grid-template-columns: minmax(0, 1fr) 100px 128px 76px 46px 58px; align-items: center; column-gap: 8px; padding: 0 8px 0 10px; border-left: 2px solid transparent; }
+.table-line .number { text-align: right; font-variant-numeric: tabular-nums; }
+.table-head { flex: none; margin: 0 0 0 -12px; padding-right: 16px; border-bottom: 1px solid var(--line-soft); }
+.table-head button { position: relative; height: 26px; font-size: 12px; font-weight: 700; color: var(--text-dim); text-align: left; white-space: nowrap; }
+.table-head button:hover,
+.table-head button[aria-pressed="true"] { color: var(--text); }
+.player-table .state { font-size: 13px; }
+.table-name,
+.table-held { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.table-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+.away .table-text { color: inherit; }
+/* The arrow points at the end with the larger values. */
+.table-head .up::after,
+.table-head .down::after { content: ""; display: inline-block; margin-left: 5px; border: solid transparent; border-width: 0 4px 5px; border-bottom-color: currentcolor; vertical-align: 2px; }
+.table-head .down::after { border-width: 5px 4px 0; border-top-color: currentcolor; }
+.table-head .number::after { position: absolute; right: 100%; top: 11px; }

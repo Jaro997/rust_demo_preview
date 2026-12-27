@@ -154,7 +154,8 @@ fn manifest_indexes(manifest: &Manifest) -> Vec<ExpectedEntry> {
         });
     }
     if let Some(terrain) = manifest.terrain.0.as_ref() {
-        for entry in [&terrain.metadata, &terrain.heights, &terrain.surface] {
+        let entries = [&terrain.metadata, &terrain.heights, &terrain.surface];
+        for entry in entries.into_iter().chain(&terrain.ground) {
             out.push(ExpectedEntry {
                 path: entry.path.clone(),
                 bytes: entry.bytes,

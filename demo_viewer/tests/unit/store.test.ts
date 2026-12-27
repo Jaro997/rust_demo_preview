@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { getSnapshot, initialUiState, subscribe, update, type UiState } from '../../src/state/store.ts';
+import { slot } from '../../src/state/slot.ts';
+import { defaultSettings } from '../../src/state/settings.ts';
+import { settingRow } from '../../src/state/settingsCatalog/index.ts';
+import { undo } from '../../src/state/settingsCatalog/undo.ts';
 import { ReplayUI } from '../../src/state/replayUi.ts';
 import type { EntityState, Manifest, PlayerCatalog, Snapshot } from '../../src/replay/types.ts';
 
@@ -14,7 +18,7 @@ const players: PlayerCatalog = { players: [
 ] };
 const row = (entity: string, steamId: string, name: string, clanId: string | null): EntityState =>
   ({ entity, components: { network: { prefabId: null, group: null }, player: { steamId, name }, ...(clanId ? { affiliation: { clanId, teamId: null } } : {}) } });
-const snapshot: Snapshot = { tMs: 0, afterSeq: 0, entities: [row('2:0', B, 'Bob', '42')], chat: [], endpoints: [], activity: [] };
+const snapshot: Snapshot = { tMs: 0, afterSeq: 0, entities: [row('2:0', B, 'Bob', '42')], chat: [], endpoints: [], activity: [], signals: [] };
 
 const resetState = (): void => { update(state => { Object.assign(state, initialUiState()); }); };
 
@@ -48,72 +52,97 @@ test('facade status, manifest, and warning fields', () => {
   assert.equal(s.statusMessage, 'Ready. Paused at 0.');
 
   ui.setLogStatus('Exported 3 chat records.');
-  s = getSnapshot();
-  assert.equal(s.statusMessage, 'Exported 3 chat records.');
-  assert.equal(s.statusPhase, null);
+  assert.equal(slot.get().message?.text, 'Exported 3 chat records.');
 
   ui.setWarnings(['a', 'b']);
   assert.deepEqual(getSnapshot().warnings, ['a', 'b']);
-
-  ui.showFps(59.6);
-  s = getSnapshot();
-  assert.equal(s.fps, 60);
-  assert.equal(s.frameMs, '(16.8ms)');
-
-  assert.doesNotThrow(() => ui.showCamera([1, 2, 3]));
 });
 
-test('facade selection and follow tracking', () => {
+test('selecting a player opens the card and does not touch the camera', () => {
   const ui = new ReplayUI();
-  const follows: boolean[] = [];
   const selected: (string | null)[] = [];
-  ui.onFollowToggle = enabled => { follows.push(enabled); };
   ui.onSelect = entity => { selected.push(entity); };
   ui.setManifest(manifest);
   ui.setPlayers(players);
   ui.show(snapshot, 1000);
 
-  ui.selectPlayerBySteamId(B);
-  let s = getSnapshot();
-  assert.equal(s.selectedSteamId, B);
-  assert.equal(s.inspectorSteamId, B);
-  assert.equal(s.selectionTick, 1);
-  assert.equal(ui.selectedEntity(), '2:0');
-  assert.deepEqual(selected, ['2:0']);
-
-  ui.selectEntity('2:0');
+  ui.select(B);
   assert.equal(getSnapshot().selectedSteamId, B);
-  assert.equal(getSnapshot().openGroup, 'clan:42');
-
-  ui.setFollowing(true, 'Bob');
-  s = getSnapshot();
-  assert.equal(s.following, true);
-  assert.equal(s.followName, 'Bob');
-  assert.deepEqual(follows, [true]);
-  ui.show(snapshot, 1000);
-  assert.equal(getSnapshot().followWaiting, false);
-  ui.show({ ...snapshot, entities: [] }, 1000);
-  assert.equal(getSnapshot().followWaiting, true, 'an absent followed player is a waiting state');
-  ui.show(snapshot, 1000);
-  assert.equal(getSnapshot().followWaiting, false, 'a respawn clears the waiting state');
-  ui.setFollowing(false);
-  assert.equal(getSnapshot().followName, '');
-  assert.equal(getSnapshot().followWaiting, false);
-  assert.deepEqual(follows, [true, false]);
-
-  ui.selectPlayerBySteamId('');
-  assert.equal(getSnapshot().selectedSteamId, B, 'an empty steam id is ignored');
+  assert.equal(getSnapshot().mode, 'free');
+  assert.equal(ui.selectedEntity(), '2:0');
+  assert.equal(ui.steamIdOf('2:0'), B);
+  ui.select(A);
+  assert.equal(ui.selectedEntity(), null, 'Alice is not here right now');
+  ui.select(null);
+  assert.deepEqual(selected, ['2:0', null, null]);
 });
 
-test('facade view toggles notify the view-change callback', () => {
+test('the start camera is set once per demo', () => {
   const ui = new ReplayUI();
-  const changes: { showPlayers: boolean; playerGear: boolean }[] = [];
-  ui.onViewChange = (view, labels) => { changes.push({ showPlayers: view.showPlayers, playerGear: labels.playerGear }); };
-  ui.setViewKey('showPlayers', false);
-  assert.equal(getSnapshot().view.showPlayers, false);
-  ui.setPlayerLabelKey('playerGear', true);
-  assert.equal(getSnapshot().playerLabels.playerGear, true);
-  assert.deepEqual(changes, [{ showPlayers: false, playerGear: false }, { showPlayers: false, playerGear: true }]);
+  let starts = 0;
+  ui.onStart = () => { starts++; };
+  ui.setManifest(manifest, 'one');
+  ui.show(snapshot, 1000);
+  ui.show(snapshot, 1000);
+  assert.equal(starts, 1);
+  ui.reset();
+  ui.setManifest(manifest, 'one');
+  ui.show(snapshot, 1000);
+  assert.equal(starts, 2, 'the same file opened again starts again');
+});
+
+test('settings reach the scene, stay in their limits, and survive a new demo', () => {
+  const ui = new ReplayUI();
+  const seen: [fov: number, whole: boolean][] = [];
+  ui.onSettings = (settings, whole = false) => { seen.push([settings.fov, whole]); };
+  const fov = settingRow('fov');
+  ui.setSetting(fov, 90);
+  ui.setSetting(fov, 999);
+  ui.setSetting(fov, Number.NaN);
+  ui.setSetting(fov, 120);
+  ui.setSetting(settingRow('playerModels'), 'clan');
+  ui.reset();
+  assert.deepEqual(seen, [[90, false], [120, false], [120, false], [120, true]], 'the same value again changes nothing');
+  assert.equal(getSnapshot().settings.view.realPlayers, false);
+  ui.resetSettings();
+  assert.deepEqual(getSnapshot().settings, defaultSettings());
+});
+
+test('undo takes back rows, one drag at a time, and not the keys of the page', () => {
+  const ui = new ReplayUI();
+  ui.resetSettings();
+  undo.set({ steps: [] });
+  const now = () => getSnapshot().settings;
+  ui.setSetting(settingRow('quality'), 'low');
+  for (const value of [70, 80, 90]) ui.slideSetting(settingRow('fov'), value);
+  assert.equal(undo.get().steps.length, 1, 'a drag counts when it ends');
+  ui.endSlide(settingRow('fov'));
+  ui.setNumber('volume', 20);
+  assert.deepEqual(undo.get().steps.map(step => step.what), ['Quality Low', 'Field of view 90°']);
+  ui.undo();
+  assert.deepEqual([now().fov, now().preset, now().volume], [60, 'low', 20]);
+  ui.undo();
+  ui.undo();
+  assert.deepEqual(now(), { ...defaultSettings(), volume: 20 });
+  ui.endSlide(settingRow('fov'));
+  assert.equal(undo.get().steps.length, 0, 'a click on a slider without a change is no step');
+});
+
+test('the keys for sound, info, and walls go through their states', () => {
+  const ui = new ReplayUI();
+  ui.resetSettings();
+  const now = () => getSnapshot().settings;
+  assert.equal(ui.toggleSound(), false);
+  ui.setNumber('volume', 60);
+  assert.deepEqual([now().sound, now().volume], [true, 60], 'raising the volume turns the sound on');
+  ui.setNumber('volume', 0);
+  assert.equal(ui.toggleSound(), true);
+  assert.equal(now().volume, 50, 'sound on at volume 0 would be silent');
+  assert.equal(ui.toggleInfo(), false);
+  assert.equal(ui.toggleInfo(), true);
+  assert.deepEqual([ui.nextWalls(), ui.nextWalls(), ui.nextWalls()], ['Names and bodies', 'Off', 'Names']);
+  ui.setFlag('oneList', true);
+  assert.equal(now().oneList, true);
 });
 
 test('a new facade resets the store and dispose is idempotent', () => {
@@ -127,7 +156,6 @@ test('a new facade resets the store and dispose is idempotent', () => {
   const s = getSnapshot();
   assert.equal(s.phase, 'open');
   assert.equal(s.statusMessage, '');
-  assert.equal(s.fps, '—');
   fresh.dispose();
   fresh.dispose();
   assert.equal(disposals, 1);

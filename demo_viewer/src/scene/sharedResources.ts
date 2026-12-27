@@ -1,18 +1,41 @@
 import * as THREE from 'three';
 import { setDrawOrder } from './drawOrder.ts';
 
-/** Values handed out by content key and freed after the last user releases them. */
+/** What a pool does with values that nobody uses at the moment. */
+export interface Idle<T> {
+  /** Sizes that may stay in all, and the size of one value. A larger one never stays. */
+  readonly most: number;
+  size(value: T): number;
+  /** A value loses its last user, or finds a new one. */
+  rest?(value: T, resting: boolean): void;
+}
+
+/** Values handed out by content key and freed after the last user releases them. With
+ * `idle`, the last ones stay for a while, because the next user often comes soon. */
 export class RefPool<T> {
   private readonly entries = new Map<string, { value: T; refs: number }>();
+  /** Entries without a user, the oldest first, with their sizes. */
+  private readonly resting = new Map<string, number>();
+  private restingSize = 0;
   private readonly free: (value: T) => void;
+  private readonly idle: Idle<T> | undefined;
 
-  constructor(free: (value: T) => void) { this.free = free; }
+  constructor(free: (value: T) => void, idle?: Idle<T>) { this.free = free; this.idle = idle; }
 
-  get size(): number { return this.entries.size; }
+  /** Number of values with a user. */
+  get size(): number { return this.entries.size - this.resting.size; }
+
+  *values(): Iterable<T> { for (const { value } of this.entries.values()) yield value; }
 
   acquire(key: string, create: () => T): T {
     let entry = this.entries.get(key);
     if (!entry) this.entries.set(key, entry = { value: create(), refs: 0 });
+    const size = this.resting.get(key);
+    if (size !== undefined) {
+      this.resting.delete(key);
+      this.restingSize -= size;
+      this.idle?.rest?.(entry.value, false);
+    }
     entry.refs++;
     return entry.value;
   }
@@ -20,8 +43,34 @@ export class RefPool<T> {
   release(key: string): void {
     const entry = this.entries.get(key);
     if (!entry || --entry.refs > 0) return;
+    const { idle } = this;
+    idle?.rest?.(entry.value, true);
+    const size = idle?.size(entry.value) ?? Infinity;
+    if (!idle || size > idle.most) { this.drop(key); return; }
+    this.resting.set(key, size);
+    this.restingSize += size;
+    for (const [oldest, its] of this.resting) {
+      if (this.restingSize <= idle.most) break;
+      this.resting.delete(oldest);
+      this.restingSize -= its;
+      this.drop(oldest);
+    }
+  }
+
+  /** Free the values without a user that match. */
+  clearResting(matches: (value: T) => boolean): void {
+    for (const [key, size] of [...this.resting]) {
+      if (!matches(this.entries.get(key)!.value)) continue;
+      this.resting.delete(key);
+      this.restingSize -= size;
+      this.drop(key);
+    }
+  }
+
+  private drop(key: string): void {
+    const { value } = this.entries.get(key)!;
     this.entries.delete(key);
-    this.free(entry.value);
+    this.free(value);
   }
 }
 

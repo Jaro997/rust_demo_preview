@@ -1,0 +1,136 @@
+/* ---------------------- controls ---------------------- */
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+button:disabled { cursor: default; }
+:focus-visible { outline: 1px solid var(--fill); outline-offset: 1px; }
+
+.btn {
+  position: relative;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.btn:hover:not(:disabled) { border-color: var(--fill); background: #1c1f25; }
+.btn:disabled { color: var(--text-dimmer); border-color: var(--line-soft); }
+/* The main button of a dialog. */
+.btn-primary { background: var(--fill); border-color: var(--fill); color: var(--ink); }
+.btn-primary:hover:not(:disabled) { background: #fff; border-color: #fff; }
+
+.tabs { display: flex; border: 1px solid var(--line-soft); }
+.tab { position: relative; flex: 1; height: 28px; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+.tab:hover { color: var(--text); background: var(--hover); }
+.tab.active { color: var(--text); }
+/* What is open or chosen has a line, not a fill. */
+.btn.on::after,
+.card-actions .btn.active::after,
+.tab.active::after { content: ""; position: absolute; left: -1px; right: -1px; bottom: -1px; height: 2px; background: var(--fill); }
+
+.icon-btn { width: 24px; height: 24px; color: var(--text-dim); }
+.icon-btn:hover { color: var(--text); background: var(--hover); }
+
+.link {
+  color: var(--text-dim);
+  font-size: 12px;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+}
+.link:hover { color: var(--text); text-decoration-color: currentcolor; }
+
+/* The letters of this font stand high, so the room above them is larger. */
+kbd {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  padding: 2px 5px 0;
+  color: var(--text);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+input[type="text"],
+input[type="search"] {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px 2px;
+  font: inherit;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+}
+input::placeholder { color: var(--text-dimmer); }
+input[type="text"]:focus,
+input[type="search"]:focus { outline: none; border-color: var(--fill); }
+
+input[type="checkbox"] {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+input[type="checkbox"]:checked { background: var(--fill); border-color: var(--fill); }
+input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--ink);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 26px;
+  cursor: pointer;
+}
+.check:hover { color: #fff; }
+.check.is-disabled { opacity: 0.5; cursor: default; }
+
+input[type="range"] {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track { height: 4px; background: var(--track); }
+input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; margin-top: -4px; background: var(--fill); }
+input[type="range"]::-moz-range-track { height: 4px; background: var(--track); }
+input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: none; border-radius: 0; background: var(--fill); }
+
+select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: #1b1e23;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  cursor: pointer;
+}
+select:hover { border-color: var(--text-dimmer); }
+select:focus-visible { outline: none; border-color: var(--fill); }

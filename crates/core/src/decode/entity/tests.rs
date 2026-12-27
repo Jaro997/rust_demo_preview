@@ -1048,3 +1048,83 @@ fn repeated_item_ownership_entries_emit_one_stat_each() {
         .collect();
     assert_eq!(names, ["crafted", "stored"]);
 }
+
+#[test]
+fn player_appearance_is_kept_as_the_game_packs_it() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    let appearance = |decoder: &mut Decoder, player: &[u8]| {
+        let body = entities(&network_bytes(42), &msg(3, player));
+        let parts = partial_map(&decode_one(decoder, &body, 145)[0]).clone();
+        let look = parts.player.expect("player").appearance?;
+        Some((look.packed.0, look.extra, look.cosmetics))
+    };
+    let field = |fields: &[Vec<u8>]| msg(38, &fields.concat());
+    assert_eq!(appearance(&mut decoder, &scalar(2, 5)), None);
+    assert_eq!(
+        appearance(&mut decoder, &field(&[])),
+        Some((0, 0, Vec::new())),
+        "the game leaves out zero values"
+    );
+    let packed = 0xfedc_ba98_7654_3210;
+    // A repeated number is written one by one or as one packed list.
+    let single = [
+        scalar(1, packed),
+        scalar(2, 7),
+        scalar(2, 300),
+        scalar(3, 9),
+    ];
+    let list = [
+        scalar(1, packed),
+        msg(2, &[encode_varint(7), encode_varint(300)].concat()),
+        scalar(3, 9),
+    ];
+    for fields in [&single[..], &list[..]] {
+        assert_eq!(
+            appearance(&mut decoder, &field(fields)),
+            Some((packed, 9, vec![7, 300]))
+        );
+    }
+    let unsupported = decoder.coverage().unsupported_fields;
+    assert!(!unsupported.contains(&"BasePlayer.field38".to_owned()));
+    let twice = [scalar(1, 1), scalar(1, 2)];
+    let body = entities(&network_bytes(42), &msg(3, &field(&twice)));
+    decode_err(
+        &mut decoder,
+        &body,
+        145,
+        "duplicate supported singular field 1",
+    );
+}
+
+#[test]
+fn a_looped_emote_comes_with_the_player_and_its_absence_clears_nothing() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    for (player, expected) in [
+        (scalar(27, 478_760_625), Some(478_760_625)),
+        (scalar(27, 0), None),
+        (scalar(2, 5), None),
+    ] {
+        let body = entities(&network_bytes(42), &msg(3, &player));
+        let obs = decode_one(&mut decoder, &body, 145);
+        let emote = partial_map(&obs[0]).emote.clone();
+        assert_eq!(emote.map(|emote| emote.id), expected);
+        assert!(!is_cleared(&obs[0], ComponentName::Emote));
+    }
+}
+
+#[test]
+fn the_time_of_the_day_comes_from_the_date_of_the_game() {
+    let mut decoder = Decoder::new(test_header(100, Some(1)), None).expect("decoder");
+    // 19 hours after midnight of day 738,000, as a time of the kind UTC.
+    let date = (738_000 * 24 + 19) * 3_600 * 10_000_000_u64;
+    for (payload, expected) in [
+        (scalar(1, date), Some(19 * 3_600_000)),
+        (scalar(1, date | 1 << 62), Some(19 * 3_600_000)),
+        (Vec::new(), None),
+    ] {
+        let body = entities(&network_bytes(7), &msg(7, &payload));
+        let obs = decode_one(&mut decoder, &body, 145);
+        let environment = partial_map(&obs[0]).environment.clone();
+        assert_eq!(environment.map(|time| time.day_ms), expected);
+    }
+}

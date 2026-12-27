@@ -1,4 +1,5 @@
 use super::*;
+use crate::terrain::check_ground;
 use crate::terrain::test_helpers::*;
 use crate::wire::encode_varint;
 
@@ -110,11 +111,12 @@ fn placed(prefab_id: u32, position: [f32; 3]) -> Vec<u8> {
 }
 
 #[test]
-fn prepare_keeps_only_decor_placements() {
+fn prepare_keeps_only_visible_placements() {
     let decor_id = 84_019_840;
     let mut body = world(1000);
     body.extend(blob(3, &placed(decor_id, [1.0, 2.0, 3.0])));
-    body.extend(blob(3, &placed(12_345, [4.0, 5.0, 6.0])));
+    // A sound emitter at a river.
+    body.extend(blob(3, &placed(193_278_483, [4.0, 5.0, 6.0])));
     let (_guard, path) = temp_map(&map_bytes(&body, false));
     let prepared = prepare(&test_header(Some(1000)), &path).expect("bake");
     assert_eq!(prepared.decor.len(), 1);
@@ -127,13 +129,13 @@ fn resolution_caps_and_density() {
         ("height", height_bytes(&[0, 1, 2, 3])),
         ("topology", topology_bytes(&[0, 0, 0, 0])),
     ]);
-    let terrain = bake_terrain(1000, layers).expect("bake");
+    let terrain = bake_terrain(1000, layers, &[]).expect("bake");
     assert_eq!(terrain.metadata.surface_width, 2000);
     let layers = layers_of(&[
         ("height", height_bytes(&[0, 1, 2, 3])),
         ("alpha", vec![0_u8; 64 * 64]),
     ]);
-    let terrain = bake_terrain(8, layers).expect("bake");
+    let terrain = bake_terrain(8, layers, &[]).expect("bake");
     assert_eq!(terrain.metadata.surface_width, 64);
 }
 
@@ -199,7 +201,7 @@ fn grid_bounds_fail() {
         let layers = layers_of(&[(name, data)]);
         assert!(
             matches!(
-                bake_terrain(1000, layers),
+                bake_terrain(1000, layers, &[]),
                 Err(MapError::Layer {
                     layer,
                     reason: "must be a bounded square grid of at least 2 by 2"
@@ -214,7 +216,7 @@ fn grid_bounds_fail() {
     ]);
     assert!(
         matches!(
-            bake_terrain(1000, layers),
+            bake_terrain(1000, layers, &[]),
             Err(MapError::Layer {
                 layer: "alpha",
                 reason: "must be a bounded square grid of at least 2 by 2"
@@ -227,7 +229,7 @@ fn grid_bounds_fail() {
         ("height", height_bytes(&[0, 1, 2, 3])),
         ("splat", vec![0_u8; 8 * 4 * 4]),
     ]);
-    let terrain = bake_terrain(8, layers).expect("color plane at its own side");
+    let terrain = bake_terrain(8, layers, &[]).expect("color plane at its own side");
     assert_eq!(terrain.metadata.surface_width, 16);
 }
 
@@ -246,12 +248,12 @@ fn parallel_bake_matches_a_single_threaded_bake_and_writes_valid_png() {
             ("biome", vec![128_u8, 0, 0, 0]),
         ])
     };
-    let parallel = bake_terrain(8, layers()).expect("parallel bake");
+    let parallel = bake_terrain(8, layers(), &[]).expect("parallel bake");
     let single = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .expect("pool")
-        .install(|| bake_terrain(8, layers()).expect("single-thread bake"));
+        .install(|| bake_terrain(8, layers(), &[]).expect("single-thread bake"));
     assert_eq!(parallel.surface, single.surface, "same surface bytes");
     assert_eq!(parallel.heights, single.heights, "same height bytes");
 
@@ -281,7 +283,7 @@ fn bake_side_caps_large_worlds() {
         ("height", height_bytes(&[0, 1, 2, 3])),
         ("topology", topology_bytes(&[0, 0, 0, 0])),
     ]);
-    let terrain = bake_terrain(5000, layers).expect("bake");
+    let terrain = bake_terrain(5000, layers, &[]).expect("bake");
     assert_eq!(
         usize::try_from(terrain.metadata.surface_width).expect("width"),
         MAX_BAKE_SIDE
@@ -298,7 +300,7 @@ fn world_size_bounds_fail() {
         let layers = layers_of(&[("height", height_bytes(&[0, 1, 2, 3]))]);
         assert!(
             matches!(
-                bake_terrain(size, layers),
+                bake_terrain(size, layers, &[]),
                 Err(MapError::WorldSize {
                     max: MAX_WORLD_SIZE,
                     ..
@@ -307,4 +309,26 @@ fn world_size_bounds_fail() {
             "size {size}"
         );
     }
+}
+
+#[test]
+fn paths_of_the_map_reach_the_ground_part() {
+    let nodes = [[0.0, 1.0, 2.0], [30.0, 1.0, 2.0]];
+    let mut body = world(1000);
+    body.extend(blob(4, &path_message("Road 1", 0x800, 1, &nodes)));
+    let part = |body: &[u8]| {
+        let (_guard, path) = temp_map(&map_bytes(body, true));
+        let prepared = prepare(&test_header(Some(1000)), &path).expect("bake");
+        let ground = prepared.terrain.ground.clone().expect("a ground part");
+        assert_eq!(check_ground(&ground), Ok(()));
+        let count = u32::from_le_bytes(*ground[28..].first_chunk().expect("four bytes"));
+        (count, prepared.terrain.warnings.clone())
+    };
+    let (count, warnings) = part(&body);
+    assert_eq!((count, warnings.len()), (1, 1), "{warnings:?}");
+    // One bad path is not worth the map.
+    let bad = [[f32::NAN, 1.0, 2.0], [30.0, 1.0, 2.0]];
+    body.extend(blob(4, &path_message("Road 2", 0x800, 1, &bad)));
+    let (count, warnings) = part(&body);
+    assert_eq!((count, warnings.len()), (1, 2), "{warnings:?}");
 }

@@ -1,17 +1,60 @@
 import * as THREE from 'three';
 import type { Bounds } from './assets.ts';
 import { LOAD_PRIORITY } from './loadQueue.ts';
-import { InstanceBatch } from './instanceBatch.ts';
+import { InstanceBatch, NO_LIMITS, type DrawLimits } from './instanceBatch.ts';
 import { ModelGroup, type ModelSource } from './modelGroup.ts';
 import type { CullView } from './cullView.ts';
+import type { DoorMotion } from './doors.ts';
+import type { SolidShape } from './solids/solidShape.ts';
 
+/** Largest deviation in metres of a wall that stops a look. */
+const SOLID_ERROR = 0.05;
 const PLAYER_RADIUS = 0.35;      // body capsule radius
 const PLAYER_BODY_LENGTH = 0.6;  // body capsule cylinder length -> body total height 2*0.35+0.6 = 1.3
 const PLAYER_BODY_Y = 0.65;      // body capsule center height (body spans 0..1.3)
-export const PLAYER_HEAD_RADIUS = 0.25; // head sphere radius
-export const PLAYER_HEAD_Y = 1.55;      // head sphere center height (head spans 1.3..1.8)
+const PLAYER_HEAD_RADIUS = 0.25; // head sphere radius
+const PLAYER_HEAD_Y = 1.55;      // head sphere center height (head spans 1.3..1.8)
 
-export interface AssetProvider extends ModelSource { readonly usage: { models: number; encodedBytes: number; decodedBytes: number } }
+/** Far away, a lamp or a bed covers a few pixels and still costs thousands of
+ * triangles. Below this size they do not show, and their finer levels wait until the
+ * coarse ones are this wrong. Both count in detail limits of the view. */
+const FAR_PIXELS = 10;
+const FAR_DEVIATION = 4;
+
+/** Light that a player reflects at least. Shadows stay visible on players, but in the
+ * shade of a base the colour of a clan must be as easy to see as in the sun. */
+const PLAYER_LIGHT = 1.35;
+
+function playerMaterial(): THREE.MeshStandardMaterial {
+  const material = new THREE.MeshStandardMaterial({ color: 0xffffff });
+  material.onBeforeCompile = shader => {
+    // The part above the middle of the body gets more, so that the figure stays round.
+    shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>',
+      `outgoingLight = max( outgoingLight, diffuseColor.rgb * ${PLAYER_LIGHT} * ( 0.72 + 0.28 * normal.y ) );\n#include <opaque_fragment>`);
+  };
+  material.customProgramCacheKey = () => 'player';
+  return material;
+}
+
+/** The box of a thing whose model is not known. */
+const proxyMaterial = (): THREE.MeshBasicMaterial => new THREE.MeshBasicMaterial({ color: 0x8a8f98, wireframe: true, toneMapped: false, fog: false });
+
+/** Figures to prepare the shaders of the built-in ones with. */
+export function builtinSamples(): THREE.Object3D[] {
+  return [playerMaterial(), proxyMaterial()].map(material => {
+    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(), material, 1);
+    mesh.setColorAt(0, new THREE.Color());
+    return mesh;
+  });
+}
+
+export interface AssetProvider extends ModelSource {
+  readonly usage: { models: number; encodedBytes: number; decodedBytes: number };
+  /** Name of a model in the installed game, without its skin. */
+  localName?(model: string): string | undefined;
+  /** How the door in a prefab moves. Undefined when the game is not installed. */
+  motion?(path: string): Promise<DoorMotion> | undefined;
+}
 export interface Desired { model: string; matrix: THREE.Matrix4; color: THREE.Color }
 
 /** Instanced draw batches: the built-in player and proxy figures, and one batch
@@ -24,8 +67,10 @@ export class ModelBatches {
   private readonly onGroupSettled: (model: string, renderKeys: readonly string[]) => void;
   private readonly builtin = new Map<string, InstanceBatch>();
   private readonly groups = new Map<string, ModelGroup>();
+  private detail = 0;
+  private limits: DrawLimits = NO_LIMITS;
   private readonly ownedGeometry = [new THREE.CapsuleGeometry(PLAYER_RADIUS, PLAYER_BODY_LENGTH, 4, 8), new THREE.SphereGeometry(PLAYER_HEAD_RADIUS, 16, 12), new THREE.BoxGeometry(1, 1, 1)];
-  private readonly ownedMaterial = [new THREE.MeshStandardMaterial({ color: 0xffffff }), new THREE.MeshBasicMaterial({ color: 0xff66ce, wireframe: true })];
+  private readonly ownedMaterial = [playerMaterial(), proxyMaterial()];
   private disposed = false;
 
   constructor(parent: THREE.Group, assets: AssetProvider, onGroupSettled: (model: string, renderKeys: readonly string[]) => void) {
@@ -120,22 +165,42 @@ export class ModelBatches {
     return this.groups.get(model)?.error;
   }
 
+  /** True for a loaded model whose skin the game files do not have. */
+  skinMissing(model: string): boolean {
+    return this.groups.get(model)?.skinMissing === true;
+  }
+
   /** Bounds of a loaded model, or undefined while it loads. */
   bounds(model: string): Bounds | undefined {
     const group = this.groups.get(model);
     return group ? group.bounds : this.assets.loadedBounds?.(model);
   }
 
+  /** What nobody can look through of a drawn model. */
+  solid(model: string): SolidShape | undefined { return this.groups.get(model)?.batch?.solid(SOLID_ERROR, true); }
+
   flush(): void {
     for (const batch of this.builtin.values()) batch.flush();
     for (const group of this.groups.values()) group.batch?.flush();
+  }
+
+  private limitsFor(detail: number): DrawLimits {
+    if (detail !== this.detail) {
+      this.detail = detail;
+      this.limits = detail > 0 ? { pixels: FAR_PIXELS * detail, reach: Infinity, deviation: FAR_DEVIATION * detail } : NO_LIMITS;
+    }
+    return this.limits;
   }
 
   /** Select the instances that draw in this view. Returns true when any batch changed. */
   cull(view: CullView): boolean {
     let changed = false;
     for (const batch of this.builtin.values()) if (batch.cull(view)) changed = true;
-    for (const group of this.groups.values()) if (group.batch?.cull(view)) changed = true;
+    const limits = this.limitsFor(view.detailLimit);
+    for (const { batch } of this.groups.values()) {
+      batch?.setLimits(limits);
+      if (batch?.cull(view)) changed = true;
+    }
     return changed;
   }
 

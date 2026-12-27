@@ -102,12 +102,12 @@ test('restored checkpoints accept only valid generations and historical lifetime
 test('interpolation barriers bound checkpoint lookback and pose endpoints', async () => {
   const base: Transform = { position: [0, 0, 0], rotation: [0, 0, 0], space: 'world', positionSource: 'entity-position', rotationSource: 'entity-position', segment: 1, discontinuity: false };
   assert.equal(compatible(base, { ...base, position: [1, 0, 0] }, 100), true);
+  assert.equal(compatible(base, { ...base, position: [1, 0, 0], rotationSource: 'base-entity' }, 100), true, 'another packet with the rotation');
   for (const [label, to, gap] of [
     ['teleport flag', { ...base, discontinuity: true }, 100],
     ['space change', { ...base, space: 'unverified' as const }, 100],
     ['segment change', { ...base, segment: 2 }, 100],
     ['source change', { ...base, positionSource: 'player-tick' as const }, 100],
-    ['rotation source change', { ...base, rotationSource: 'base-entity' as const }, 100],
     ['zero gap', base, 0],
     ['gap over 1 s', base, 1001],
   ] as const) assert.equal(compatible(base, to, gap), false, label);

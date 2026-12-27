@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { LOAD_PRIORITY, LoadQueue } from '../../src/scene/loadQueue.ts';
+import { LOAD_PRIORITY, LoadQueue, type LoadPriority } from '../../src/scene/loadQueue.ts';
 
 const settle = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 
@@ -8,7 +8,7 @@ test('the load queue starts the most urgent waiting task next', async () => {
   const queue = new LoadQueue(2);
   const started: string[] = [];
   const finish = new Map<string, () => void>();
-  const run = (key: string, priority: 0 | 1 | 2 | 3): Promise<string> => queue.run(key, priority, () => {
+  const run = (key: string, priority: LoadPriority): Promise<string> => queue.run(key, priority, () => {
     started.push(key);
     return new Promise(resolve => finish.set(key, () => resolve(key)));
   });

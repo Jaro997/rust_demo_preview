@@ -405,6 +405,8 @@ fn typed_and_json_sweeps_reject_representative_oversized_string_fields() {
                 "pooledStringName":big,"effectType":null,"number":null,"targetId":null,
                 "origin":null,"normal":null,"scale":null,"bone":null,"sourceSteamId":null,
                 "distanceOverride":null,"sourceEntityId":null}),
+        serde_json::json!({"tMs":0,"seq":0,"kind":"signal.event","entity":"1:0","signal":9,
+                "text":big,"player":null}),
         serde_json::json!({"tMs":0,"seq":0,"kind":"entity.patch","entity":"1:0",
                 "set":{"player":{"steamId":null,"name":big}},"clear":[]}),
         serde_json::json!({"tMs":0,"seq":0,"kind":"entity.patch","entity":"1:0",
@@ -546,6 +548,8 @@ fn non_state_events_validate_and_reject_bad_values() {
         serde_json::json!({"tMs":5,"seq":5,"kind":"token.event","token":7}),
         serde_json::json!({"tMs":6,"seq":6,"kind":"voice.event",
                 "speakerId":"4294967295","bytes":200,"file":null,"offset":null}),
+        serde_json::json!({"tMs":7,"seq":7,"kind":"signal.event",
+                "entity":"5:0","signal":9,"text":"wave","player":"6:0"}),
     ];
     for event in &valid {
         let parsed: Event = serde_json::from_value(event.clone()).expect("deserializes");
@@ -589,6 +593,16 @@ fn non_state_events_validate_and_reject_bad_values() {
             "invalid value",
         ),
         (
+            serde_json::json!({"tMs":4,"seq":4,"kind":"signal.event",
+                    "entity":"5:0","signal":0,"text":null}),
+            "missing field `player`",
+        ),
+        (
+            serde_json::json!({"tMs":4,"seq":4,"kind":"signal.event",
+                    "entity":"5","signal":0,"text":null,"player":null}),
+            "expected networkId:generation",
+        ),
+        (
             serde_json::json!({"tMs":6,"seq":6,"kind":"voice.event",
                     "speakerId":"4294967296","bytes":200,"file":null,"offset":null}),
             "32-bit identifier out of range",
@@ -603,6 +617,46 @@ fn non_state_events_validate_and_reject_bad_values() {
             serde_json::from_value::<Event>(event.clone()).expect_err("wrong JSON type rejected");
         assert!(error.to_string().contains(rule), "{event}: {error}");
     }
+}
+
+#[test]
+fn player_appearance_is_optional() {
+    let patch = |player: serde_json::Value| {
+        serde_json::json!({"tMs":0,"seq":0,"kind":"entity.patch","entity":"1:0",
+            "set":{"player":player},"clear":[]})
+    };
+    // Recordings from before the field do not have the key, and it stays absent.
+    let old = patch(serde_json::json!({"steamId":"5","name":"a"}));
+    let new = patch(serde_json::json!({"steamId":"5","name":"a",
+        "appearance":{"packed":"18446744073709551615","extra":3,"cosmetics":[1,2]}}));
+    for value in [old, new] {
+        let event: Event = serde_json::from_value(value.clone()).expect("deserializes");
+        validate_event_fields(&event, 1000).expect("valid");
+        assert_eq!(serde_json::to_value(&event).expect("encodes"), value);
+    }
+    let bad = patch(serde_json::json!({"steamId":"5","name":"a",
+        "appearance":{"packed":1,"extra":3,"cosmetics":[]}}));
+    serde_json::from_value::<Event>(bad).expect_err("the packed word is text");
+}
+
+#[test]
+fn emotes_keep_their_shape() {
+    let patch = |emote: serde_json::Value| {
+        serde_json::json!({"tMs":0,"seq":0,"kind":"entity.patch","entity":"1:0",
+            "set":{"emote":emote},"clear":[]})
+    };
+    for emote in [
+        serde_json::json!({"id":4_294_967_295_u32,"startMs":5}),
+        serde_json::json!({"id":7,"startMs":5,"rps":{"tMs":9,"hand":2,"outcome":0}}),
+    ] {
+        let value = patch(emote);
+        let event: Event = serde_json::from_value(value.clone()).expect("deserializes");
+        validate_event_fields(&event, 1000).expect("valid");
+        assert_eq!(serde_json::to_value(&event).expect("encodes"), value);
+    }
+    let late = patch(serde_json::json!({"id":7,"startMs":9_007_199_254_740_992_u64}));
+    let event: Event = serde_json::from_value(late).expect("deserializes");
+    assert_rejected(validate_event_fields(&event, 1000), "expected safe integer");
 }
 
 #[test]
@@ -1057,6 +1111,19 @@ fn manifest_rejects_bad_coverage_and_terrain() {
         )),
         "invalid terrain record count",
     );
+    let with_ground = |records: u64| {
+        check_manifest(&mutate_manifest(
+            "terrain",
+            serde_json::json!({
+                "metadata": {"path": "terrain/metadata.json", "bytes": 10, "records": 1},
+                "heights": {"path": "terrain/heights.bin", "bytes": 10, "records": 0},
+                "surface": {"path": "terrain/surface.png", "bytes": 10, "records": 0},
+                "ground": {"path": "terrain/ground.bin", "bytes": 10, "records": records}
+            }),
+        ))
+    };
+    with_ground(0).expect("a ground part is allowed");
+    assert_rejected(with_ground(1), "invalid terrain record count");
 }
 
 #[test]

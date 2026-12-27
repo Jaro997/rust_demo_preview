@@ -1,20 +1,18 @@
 import * as THREE from 'three';
 import {
-  LabelSlotPool, labelShown, playerLabelMode, visibleLabels,
+  LabelSlotPool, labelShown, MAX_SCENE_LABELS, visibleLabels,
   PLAYER_FULL_LABEL_DISTANCE, PLAYER_LABEL_DISTANCE,
 } from './labels.ts';
 import type { LabelIcon, LabelSettings } from './labels.ts';
 import type { EntityVisual } from './entityVisual.ts';
 import { labelHeight, type LabelRows } from './labelRows.ts';
-import { buildContent, fillLabelInputs, labelContentInputs, labelSignature, sameLabelInputs } from './labelContent.ts';
-import type { ContentMemory, LabelContent } from './labelContent.ts';
+import { labelGeometry, labelMaterial, LabelSheet, type Cell, type KeptPicture } from './labelSheet.ts';
+import { buildContent, fillLabelInputs, LABEL_MARK, labelContentInputs, labelMode, labelSignature, PLAIN, sameLabelInputs } from './labelContent.ts';
+import type { ContentMemory, LabelContent, LabelSign } from './labelContent.ts';
 import { clanColorCss, itemImageUrl } from '../utils.ts';
 import type { EntityState } from '../replay/types.ts';
 
 const _labelPoint = new THREE.Vector3();
-const _pickRay = new THREE.Raycaster();
-const _pickNdc = new THREE.Vector2();
-const _pickTargets: THREE.Object3D[] = [];
 const _labelDepthView = new THREE.Vector3();
 
 // Canvas uses a fixed ratio so text/icons do not stretch.
@@ -22,8 +20,13 @@ const LABEL_BASE_H = 48;
 const LABEL_ICON_SIZE = 48;
 const LABEL_ICON_GAP = 4;
 const LABEL_ROW_H = LABEL_ICON_SIZE + LABEL_ICON_GAP;
-const LABEL_DISTANT_SIZE = 8;      // distant clan square, 8 screen px
-const LABEL_BASE_WIDTH = 512;
+const LABEL_DISTANT_SIZE = 10;     // distant clan square, 8 screen px inside its edge
+const LABEL_DISTANT_EDGE = 1;
+/** Edge of a square and rim of a colour bar while the player shoots. */
+const LABEL_SHOT_EDGE = 3, LABEL_SHOT_RIM = 4;
+/** A square of somebody who is dead, asleep, or offline. */
+const LABEL_OUT_ALPHA = 0.5;
+const LABEL_EDGE_COLOR = '#17191b'; // shows the square on snow and clouds
 
 const LABEL_SCREEN_RATIO = 220 / 512;
 const LABEL_LEFT = 8;      // left padding before swatch/name/icon rows
@@ -33,9 +36,14 @@ const LABEL_SWATCH_HEIGHT = 28;
 const LABEL_TEXT_GAP = 6;  // gap between swatch and name text
 const LABEL_RIGHT = 12;    // right padding behind name/icon rows
 const LABEL_NAME_MIN_CHARS = 3;
-const LABEL_TEXT_FONT = '28px sans-serif';
+/** The same fonts as in the page. */
+const LABEL_TEXT_FONT = '28px Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif, "Segoe UI Emoji"';
+/** Measured texts to remember. */
+const MAX_NAME_WIDTHS = 2000;
 const LABEL_TEXT_BASELINE_Y = 34;
 const LABEL_TEXT_COLOR = '#ffffff';
+/** Behind the name of a player who is down, in the colour that this state has everywhere. */
+const LABEL_DOWNED = ' downed', LABEL_DOWNED_COLOR = '#d2ab6d';
 const LABEL_BACKGROUND = '#17191bdd';
 const LABEL_ICON_FONT = '24px monospace';
 const LABEL_ICON_LETTER_COLOR = '#a09b91';
@@ -48,7 +56,10 @@ const LABEL_ICON_BORDER = '#5a5e66';
 const LABEL_ICON_BORDER_HELD = '#efece3';
 
 const LABEL_NAME_MIN_MEASURE = 'M'.repeat(LABEL_NAME_MIN_CHARS);
-const LABEL_SELECTED = '#ffdd44';
+/** The frame of the player under the pointer, and the line under the name of the player of
+ * the open card. The picture of a name is drawn at less than half its size, that of a
+ * square is not. */
+const LABEL_FRAME = 3, LABEL_LINE = 5, LABEL_DISTANT_LINE = 2;
 
 // Fit name width or widest icon row.
 function labelCanvasWidth(content: { swatch: boolean; rows: readonly (readonly LabelIcon[])[] }, nameTextWidth: number, minNameTextWidth: number): number {
@@ -61,13 +72,9 @@ function labelCanvasWidth(content: { swatch: boolean; rows: readonly (readonly L
   return Math.ceil(Math.max(textWidth, iconWidth));
 }
 
-// True when the canvas resized and its CanvasTexture must be rebuilt.
-function labelResizeNeeded(current: { width: number; height: number }, dims: { width: number; height: number }): boolean {
-  return current.width !== dims.width || current.height !== dims.height;
-}
-
 function get2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
-  const context = canvas.getContext('2d');
+  // The pixels go to the graphics card right after they are painted.
+  const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('2d canvas context unavailable');
   return context;
 }
@@ -80,27 +87,45 @@ function labelDepth(camera: THREE.PerspectiveCamera, point: THREE.Vector3): numb
 
 // World units per screen pixel at a depth.
 function worldPerPixel(camera: THREE.PerspectiveCamera, depth: number, canvasHeight: number): number {
-  return depth > 0 ? 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * depth / Math.max(1, canvasHeight) : 0;
+  return depth > 0 ? 2 * Math.tan(THREE.MathUtils.degToRad(camera.getEffectiveFOV() / 2)) * depth / Math.max(1, canvasHeight) : 0;
 }
 
 interface LabelSlot {
-  sprite: THREE.Sprite;
-  context: CanvasRenderingContext2D;
-  texture: THREE.CanvasTexture;
-  canvas: HTMLCanvasElement;
+  /** Where its picture is. */
+  cell: Cell | null;
+  readonly position: THREE.Vector3;
+  /** The place in the picture before. */
+  readonly before: THREE.Vector3;
+  /** Pixels on the screen. */
+  width: number;
+  height: number;
   signature: string;
   dirty: boolean;
   entity: string | null;
+  /** It shows the name, not only the square of a distant player. */
+  named: boolean;
 }
-interface IconEntry { img: HTMLImageElement | null; settled: boolean }
 
-// Owns sprite labels: stable slots, fixed screen-pixel painting, icon cache, picking.
+/** The player of a label. */
+export interface LabelHit { readonly entity: string; readonly named: boolean }
+interface IconEntry { img: HTMLImageElement | ImageBitmap | null; settled: boolean }
+
+/** A label to prepare the shader of the labels with. */
+export const labelSample = (): THREE.Mesh => new THREE.Mesh(labelGeometry(1), labelMaterial(null));
+
+/** The labels above players and objects: stable slots, painting in pixels of the screen, a
+ * cache of icons, and picking. */
 export class LabelRenderer {
-  private readonly scene: THREE.Scene;
   private readonly canvas: HTMLCanvasElement;
+  private readonly sheet: LabelSheet;
+  /** All labels are painted here. */
+  private readonly brush = get2d(document.createElement('canvas'));
+  /** The labels in the picture, the nearest one first. */
+  private readonly shown: LabelSlot[] = [];
   private readonly camera: THREE.PerspectiveCamera;
   private readonly entities: (annotations: boolean) => readonly LabelRows[];
   private readonly hidden: (row: EntityVisual) => boolean;
+  private readonly sign: (row: EntityVisual) => LabelSign;
   private readonly snapshotRow: (entity: string) => EntityState | undefined;
   private readonly invalidate: () => void;
   private readonly labelSlots: LabelSlot[] = [];
@@ -108,10 +133,11 @@ export class LabelRenderer {
   private readonly activeLabels = new Set<string>();
   // Assembled content per entity, rebuilt only when its inputs change.
   private readonly contentCache = new Map<string, ContentMemory>();
+  /** Pixels that a text takes. */
+  private readonly nameWidths = new Map<string, number>();
   // Item-icon cache keyed by shortname (crossOrigin set before src for WebGL upload).
   private readonly iconCache = new Map<string, IconEntry>();
   private readonly iconWaiters = new Map<string, Set<LabelSlot>>();
-  private labelGeometry?: THREE.BufferGeometry;
   private settings: LabelSettings = {
     annotations: false, playerLabelsVisible: true,
     playerFullLabelDistance: PLAYER_FULL_LABEL_DISTANCE, playerLabelDistance: PLAYER_LABEL_DISTANCE,
@@ -121,43 +147,55 @@ export class LabelRenderer {
   overflow = false;
 
   constructor(options: {
-    scene: THREE.Scene;
+    /** Holds the labels. */
+    scene: THREE.Object3D;
+    renderer: THREE.WebGLRenderer;
     canvas: HTMLCanvasElement;
     camera: THREE.PerspectiveCamera;
     /** Label candidates: every entity with annotations, otherwise the players. */
     entities: (annotations: boolean) => readonly LabelRows[];
     hidden: (row: EntityVisual) => boolean;
+    /** Read at once, so it can be the same object each time. */
+    sign?: (row: EntityVisual) => LabelSign;
     snapshotRow: (entity: string) => EntityState | undefined;
     /** A label must repaint although neither the view nor the replay changed. */
     invalidate?: () => void;
   }) {
-    this.scene = options.scene; this.canvas = options.canvas; this.camera = options.camera;
-    this.entities = options.entities; this.hidden = options.hidden; this.snapshotRow = options.snapshotRow;
+    this.canvas = options.canvas; this.camera = options.camera;
+    this.entities = options.entities; this.hidden = options.hidden; this.sign = options.sign ?? (() => PLAIN); this.snapshotRow = options.snapshotRow;
     this.invalidate = options.invalidate ?? (() => {});
+    this.sheet = new LabelSheet(options.renderer, MAX_SCENE_LABELS);
+    options.scene.add(this.sheet.mesh);
+    this.canvas.addEventListener('webglcontextrestored', this.repaint);
   }
 
-  // Fresh CanvasTexture; rebuilds need new GPU storage after a resize.
-  private createTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.minFilter = THREE.LinearFilter;
-    texture.generateMipmaps = false;
-    return texture;
-  }
+  /** The graphics card has lost all pictures. */
+  private readonly repaint = (): void => { for (const slot of this.labelSlots) slot.signature = ''; };
 
-  // Client coordinates -> clicked player label, or null.
-  pick(clientX: number, clientY: number): string | null {
+  set throughWalls(on: boolean) { this.sheet.throughWalls = on; }
+
+  /** The name of the player is in the picture. */
+  names(entity: string): boolean { return this.shown.some(slot => slot.named && slot.entity === entity); }
+
+  /** The player whose label is at a point of the page, or at most `slack` pixels beside it.
+   * `counts` can leave players out. */
+  pick(clientX: number, clientY: number, slack: { readonly name: number; readonly square: number }, counts: (entity: string) => boolean): LabelHit | null {
     const bounds = this.canvas.getBoundingClientRect();
-    _pickNdc.set((clientX - bounds.left) / bounds.width * 2 - 1, -(clientY - bounds.top) / bounds.height * 2 + 1);
-    _pickRay.setFromCamera(_pickNdc, this.camera);
-    _pickTargets.length = 0;
-    for (const slot of this.labelSlots) {
-      if (slot.sprite.visible && slot.entity !== null) _pickTargets.push(slot.sprite);
+    let best: LabelHit | null = null;
+    let bestMiss = Infinity;
+    for (const { entity, named, position, width, height } of this.shown) {
+      if (entity === null) continue;
+      _labelPoint.copy(position).project(this.camera);
+      if (_labelPoint.z >= 1) continue;
+      const x = Math.abs(bounds.left + (_labelPoint.x + 1) / 2 * bounds.width - clientX), y = Math.abs(bounds.top + (1 - _labelPoint.y) / 2 * bounds.height - clientY);
+      const miss = Math.hypot(Math.max(0, x - width / 2), Math.max(0, y - height / 2));
+      if (miss > (named ? slack.name : slack.square) || miss >= bestMiss || !counts(entity)) continue;
+      best = { entity, named };
+      // The nearest one covers the others.
+      if (miss === 0) return best;
+      bestMiss = miss;
     }
-    if (_pickTargets.length === 0) return null;
-    const hit = _pickRay.intersectObjects(_pickTargets, false)[0];
-    if (!hit) return null;
-    return this.labelSlots.find(slot => slot.sprite === hit.object)?.entity ?? null;
+    return best;
   }
 
   /** Content and repaint signature for one label. The cached input object is
@@ -165,14 +203,15 @@ export class LabelRenderer {
    * nothing per label. */
   private contentFor(row: EntityVisual, distance: number, annotations: boolean): ContentMemory {
     const state = row.category === 'player' ? this.snapshotRow(row.entity) : undefined;
+    const sign = this.sign(row);
     let cached = this.contentCache.get(row.entity);
     if (!cached) {
-      const inputs = labelContentInputs(row, distance, annotations, state, this.settings);
+      const inputs = labelContentInputs(row, distance, annotations, state, this.settings, sign);
       cached = { inputs, next: { ...inputs }, content: null, signature: '' };
       this.contentCache.set(row.entity, cached);
       this.rebuildContent(cached, row, state, annotations);
     } else {
-      fillLabelInputs(cached.next, row, distance, annotations, state, this.settings);
+      fillLabelInputs(cached.next, row, distance, annotations, state, this.settings, sign);
       if (!sameLabelInputs(cached.inputs, cached.next)) {
         cached.inputs = cached.next;
         cached.next = { ...cached.inputs };
@@ -183,38 +222,49 @@ export class LabelRenderer {
   }
 
   private rebuildContent(memory: ContentMemory, row: EntityVisual, state: EntityState | undefined, annotations: boolean): void {
-    memory.content = buildContent(row, memory.inputs.mode, annotations, state, this.settings);
+    memory.content = buildContent(row, memory.inputs.mode, annotations, state, this.settings, memory.inputs);
     memory.signature = memory.content ? labelSignature(memory.content) : '';
   }
 
-  // Resized canvases need new GPU storage.
-  private paintLabel(slot: LabelSlot, content: LabelContent): void {
-    const { context, canvas } = slot;
-    const dims = this.labelDimensions(slot, content);
-    const rebuild = labelResizeNeeded(canvas, dims);
-    if (canvas.width !== dims.width) canvas.width = dims.width;
-    if (canvas.height !== dims.height) canvas.height = dims.height;
-    if (rebuild) {
-      slot.texture.dispose();
-      slot.texture = this.createTexture(canvas);
-      slot.sprite.material.map = slot.texture;
+  /** False when the sheet has no room for the picture. */
+  private paintLabel(slot: LabelSlot, content: LabelContent): boolean {
+    const { brush: context, sheet } = this, { canvas } = context;
+    const { width: w, height: h } = this.labelDimensions(content);
+    if (slot.cell?.width !== w || slot.cell.height !== h) {
+      if (slot.cell) sheet.shelves.give(slot.cell);
+      slot.cell = sheet.shelves.take(w, h) ?? null;
+      if (!slot.cell) return false;
     }
-    const texture = slot.texture;
-    const w = dims.width, h = dims.height;
+    if (canvas.width < w) canvas.width = w;
+    if (canvas.height < h) canvas.height = h;
     context.clearRect(0, 0, w, h);
     if (content.kind === 'distant') {
-      context.fillStyle = content.swatch ?? clanColorCss(null);
+      const edge = content.shoots ? LABEL_SHOT_EDGE : LABEL_DISTANT_EDGE;
+      context.globalAlpha = content.state === 'out' && !content.aimed ? LABEL_OUT_ALPHA : 1;
+      context.fillStyle = content.aimed || content.shoots ? LABEL_MARK : LABEL_EDGE_COLOR;
       context.fillRect(0, 0, w, h);
+      context.fillStyle = content.swatch ?? clanColorCss(null);
+      context.fillRect(edge, edge, w - 2 * edge, h - 2 * edge);
+      context.globalAlpha = 1;
     } else {
       context.fillStyle = LABEL_BACKGROUND;
       context.fillRect(0, 0, w, h);
       if (content.swatch) {
+        if (content.shoots) {
+          context.fillStyle = LABEL_MARK;
+          context.fillRect(LABEL_LEFT - LABEL_SHOT_RIM, LABEL_SWATCH_TOP - LABEL_SHOT_RIM, LABEL_SWATCH + 2 * LABEL_SHOT_RIM, LABEL_SWATCH_HEIGHT + 2 * LABEL_SHOT_RIM);
+        }
         context.fillStyle = content.swatch;
         context.fillRect(LABEL_LEFT, LABEL_SWATCH_TOP, LABEL_SWATCH, LABEL_SWATCH_HEIGHT);
       }
       context.fillStyle = LABEL_TEXT_COLOR;
       context.font = LABEL_TEXT_FONT;
-      context.fillText(content.text, content.swatch ? LABEL_LEFT + LABEL_SWATCH + LABEL_TEXT_GAP : LABEL_LEFT, LABEL_TEXT_BASELINE_Y);
+      const left = content.swatch ? LABEL_LEFT + LABEL_SWATCH + LABEL_TEXT_GAP : LABEL_LEFT;
+      context.fillText(content.text, left, LABEL_TEXT_BASELINE_Y);
+      if (content.state === 'downed') {
+        context.fillStyle = LABEL_DOWNED_COLOR;
+        context.fillText(LABEL_DOWNED, left + this.measureNameWidth(content.text), LABEL_TEXT_BASELINE_Y);
+      }
       let y = LABEL_BASE_H;
       for (const row of content.rows) {
         let x = LABEL_LEFT;
@@ -225,17 +275,22 @@ export class LabelRenderer {
         y += LABEL_ROW_H;
       }
     }
-    // Selected labels get a yellow border.
     if (content.selected) {
-      context.strokeStyle = LABEL_SELECTED;
-      context.lineWidth = 2;
-      context.strokeRect(1, 1, w - 2, h - 2);
+      const line = content.kind === 'distant' ? LABEL_DISTANT_LINE : LABEL_LINE;
+      context.fillStyle = LABEL_MARK;
+      context.fillRect(0, Math.min(h, LABEL_BASE_H) - line, w, line);
     }
-    texture.needsUpdate = true;
+    if (content.aimed && content.kind !== 'distant') {
+      context.strokeStyle = LABEL_MARK;
+      context.lineWidth = LABEL_FRAME;
+      context.strokeRect(LABEL_FRAME / 2, LABEL_FRAME / 2, w - LABEL_FRAME, h - LABEL_FRAME);
+    }
+    sheet.paint(slot.cell, canvas);
+    return true;
   }
 
   // Load and cache one item icon; late loads mark waiting slots dirty.
-  private requestIcon(shortname: string, slot: LabelSlot): HTMLImageElement | null {
+  private requestIcon(shortname: string, slot: LabelSlot): IconEntry['img'] {
     let entry = this.iconCache.get(shortname);
     if (!entry) {
       entry = { img: null, settled: false };
@@ -244,7 +299,10 @@ export class LabelRenderer {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       const captured = entry;
-      img.onload = () => { captured.img = img; captured.settled = true; this.flushIconWaiters(shortname); };
+      const ready = (picture: HTMLImageElement | ImageBitmap): void => { captured.img = picture; captured.settled = true; this.flushIconWaiters(shortname); };
+      const size = LABEL_ICON_SIZE - LABEL_ICON_PADDING * 2;
+      // To make it small once is cheaper than for each picture of a label.
+      img.onload = () => { createImageBitmap(img, { resizeWidth: size, resizeHeight: size, resizeQuality: 'high' }).then(ready, () => ready(img)); };
       img.onerror = () => { captured.settled = true; this.flushIconWaiters(shortname); };
       img.src = itemImageUrl(shortname);
     } else if (!entry.settled) {
@@ -274,7 +332,7 @@ export class LabelRenderer {
 
   // One square icon cell matching the inspector slot.
   private paintIcon(slot: LabelSlot, x: number, y: number, icon: LabelIcon): void {
-    const { context } = slot;
+    const { brush: context } = this;
     const empty = icon.shortname === null && icon.displayName === null;
     context.fillStyle = (!empty && icon.held) ? LABEL_ICON_HELD_FILL : LABEL_ICON_EMPTY_FILL;
     context.fillRect(x, y, LABEL_ICON_SIZE, LABEL_ICON_SIZE);
@@ -302,58 +360,63 @@ export class LabelRenderer {
     context.strokeRect(x + 0.5, y + 0.5, LABEL_ICON_SIZE - 1, LABEL_ICON_SIZE - 1);
   }
 
-  private measureNameWidth(context: CanvasRenderingContext2D, text: string): number {
+  private measureNameWidth(text: string): number {
+    const { brush: context } = this;
+    let width = this.nameWidths.get(text);
+    if (width !== undefined) return width;
     context.font = LABEL_TEXT_FONT;
-    return context.measureText(text).width;
+    if (this.nameWidths.size >= MAX_NAME_WIDTHS) this.nameWidths.clear();
+    this.nameWidths.set(text, width = context.measureText(text).width);
+    return width;
   }
 
   // Canvas pixel dimensions for a label.
-  private labelDimensions(slot: LabelSlot, content: LabelContent): { width: number; height: number } {
-    if (content.kind === 'distant') return { width: LABEL_DISTANT_SIZE, height: LABEL_DISTANT_SIZE };
-    const textWidth = this.measureNameWidth(slot.context, content.text);
-    const minWidth = this.measureNameWidth(slot.context, LABEL_NAME_MIN_MEASURE);
+  private labelDimensions(content: LabelContent): { width: number; height: number } {
+    if (content.kind === 'distant') {
+      const size = LABEL_DISTANT_SIZE + (content.shoots ? 2 * (LABEL_SHOT_EDGE - LABEL_DISTANT_EDGE) : 0);
+      return { width: size, height: size };
+    }
+    const textWidth = this.measureNameWidth(content.text) + (content.state === 'downed' ? this.measureNameWidth(LABEL_DOWNED) : 0);
+    const minWidth = this.measureNameWidth(LABEL_NAME_MIN_MEASURE);
     const width = labelCanvasWidth({ swatch: !!content.swatch, rows: content.rows }, textWidth, minWidth);
     return { width, height: content.kind === 'full' ? LABEL_BASE_H + content.rows.length * LABEL_ROW_H : LABEL_BASE_H };
   }
 
-  // World-unit scale for a constant screen-pixel label.
-  private labelWorldScale(content: LabelContent, depth: number, canvas: { width: number; height: number }): { x: number; y: number } {
-    const worldPerPx = worldPerPixel(this.camera, depth, this.canvas.clientHeight);
-    const screenWidth = content.kind === 'distant' ? LABEL_DISTANT_SIZE : canvas.width * LABEL_SCREEN_RATIO;
-    return { x: screenWidth * worldPerPx, y: canvas.height / canvas.width * screenWidth * worldPerPx };
-  }
-
-  // Allocate a fresh label sprite.
   private createLabelSlot(): LabelSlot {
-    const canvas = document.createElement('canvas');
-    canvas.width = LABEL_BASE_WIDTH;
-    canvas.height = LABEL_BASE_H;
-    const context = get2d(canvas);
-    const texture = this.createTexture(canvas);
-    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, toneMapped: false }));
-    sprite.renderOrder = 10;
-    this.labelGeometry ??= sprite.geometry.clone();
-    sprite.geometry = this.labelGeometry;
-    const slot: LabelSlot = { sprite, context, texture, canvas, signature: '', dirty: false, entity: null };
+    const slot: LabelSlot = { cell: null, position: new THREE.Vector3(), before: new THREE.Vector3(), width: 0, height: 0, signature: '', dirty: false, entity: null, named: false };
     this.labelSlots.push(slot);
-    this.scene.add(sprite);
     return slot;
   }
 
   // Release one slot that the pool dropped after a peak.
   private destroyLabelSlot(slot: LabelSlot): void {
     this.dropIconWaiters(slot);
-    this.scene.remove(slot.sprite);
-    slot.sprite.material.dispose();
-    slot.texture.dispose();
+    if (slot.cell) this.sheet.shelves.give(slot.cell);
     const index = this.labelSlots.indexOf(slot);
     if (index >= 0) this.labelSlots.splice(index, 1);
   }
 
-  // Repaint visible labels; unchanged signatures skip paint.
   draw(settings: LabelSettings): void {
+    this.choose(settings, this.camera);
+    this.stand(this.camera, 1);
+  }
+
+  /** Put the chosen labels into the picture. A smaller `share` than one is a moment between
+   * the picture before and this one. With `kept` they go on top of that picture. */
+  stand(camera: THREE.PerspectiveCamera, share: number, kept: KeptPicture | null = null): void {
+    const { shown, sheet } = this;
+    sheet.over(kept);
+    // The nearest one covers the others.
+    shown.forEach(({ position, before, width, height, cell }, i) => {
+      const place = share === 1 ? position : _labelPoint.lerpVectors(before, position, share), perPixel = worldPerPixel(camera, labelDepth(camera, place), this.canvas.clientHeight);
+      sheet.show(shown.length - 1 - i, place, width * perPixel, height * perPixel, cell!);
+    });
+    sheet.finish(shown.length);
+  }
+
+  /** Repaint visible labels; unchanged signatures skip paint. */
+  choose(settings: LabelSettings, camera: THREE.PerspectiveCamera): void {
     this.settings = settings;
-    const camera = this.camera;
     camera.updateMatrixWorld();
     const annotations = settings.annotations;
     // Gate before the cap: only labels that actually draw count toward overflow.
@@ -361,7 +424,7 @@ export class LabelRenderer {
       if (!labelShown(row, annotations) || this.hidden(row)) return false;
       if (row.category === 'player') {
         if (!this.settings.playerLabelsVisible) return false;
-        if (playerLabelMode(distance, this.settings.playerFullLabelDistance, this.settings.playerLabelDistance) === 'none') return false;
+        if (labelMode(row, distance, this.settings, this.sign(row).most) === 'none') return false;
       }
       return true;
     };
@@ -369,9 +432,22 @@ export class LabelRenderer {
     this.overflow = overflow;
     this.activeLabels.clear();
     for (const { row } of labels) this.activeLabels.add(row.entity);
-    for (const slot of this.labelSlotPool.beginFrame(this.activeLabels)) slot.sprite.visible = false;
+    this.labelSlotPool.beginFrame(this.activeLabels);
     for (const key of this.contentCache.keys()) if (!this.activeLabels.has(key)) this.contentCache.delete(key);
 
+    if (!this.place(labels, annotations)) {
+      // Everything moves into a new sheet, twice as large if possible.
+      for (const slot of this.labelSlots) { slot.cell = null; slot.signature = ''; }
+      this.sheet.restart();
+      if (!this.place(labels, annotations)) this.overflow = true;
+    }
+  }
+
+  /** Choose what shows, and paint what is new. False when the sheet has no room for some. */
+  private place(labels: ReturnType<typeof visibleLabels>['labels'], annotations: boolean): boolean {
+    const { shown } = this;
+    let room = true;
+    shown.length = 0;
     for (const { row, distance } of labels) {
       const firstSeen = !this.labelSlotPool.owns(row.entity);
       const slot = this.labelSlotPool.get(row.entity);
@@ -380,43 +456,45 @@ export class LabelRenderer {
         this.dropIconWaiters(slot);
         slot.signature = '';
       }
-      const memory = this.contentFor(row, distance, annotations);
-      const content = memory.content;
-      if (!content) {
-        slot.sprite.visible = false;
-        continue;
-      }
+      const { content, signature } = this.contentFor(row, distance, annotations);
+      const { position } = row;
+      if (!content || !position) continue;
       slot.entity = row.category === 'player' ? row.entity : null;
-      if (slot.signature !== memory.signature || slot.dirty) {
-        this.paintLabel(slot, content);
-        slot.signature = memory.signature;
+      slot.named = content.kind === 'full';
+      if (slot.signature !== signature || slot.dirty) {
         slot.dirty = false;
+        if (!this.paintLabel(slot, content)) { slot.signature = ''; room = false; continue; }
+        slot.signature = signature;
       }
-      const position = row.position;
-      if (!position) continue;
-      _labelPoint.set(position[0], position[1] + labelHeight(row.category), position[2]);
-      slot.sprite.visible = true;
-      slot.sprite.position.copy(_labelPoint);
-      const scale = this.labelWorldScale(content, labelDepth(camera, _labelPoint), slot.canvas);
-      slot.sprite.scale.set(scale.x, scale.y, 1);
+      const { width, height } = slot.cell!, ratio = content.kind === 'distant' ? 1 : LABEL_SCREEN_RATIO;
+      slot.width = width * ratio;
+      slot.height = height * ratio;
+      slot.before.copy(slot.position);
+      slot.position.set(position[0], position[1] + labelHeight(row.category), position[2]);
+      if (firstSeen) slot.before.copy(slot.position);
+      shown.push(slot);
     }
+    return room;
   }
 
-  // Release every label sprite, texture, and icon waiter.
+  // Release every label, icon, and icon waiter.
   remove(): void {
-    for (const slot of this.labelSlots) {
-      this.scene.remove(slot.sprite);
-      slot.sprite.material.dispose();
-      slot.texture.dispose();
-    }
+    for (const { cell } of this.labelSlots) if (cell) this.sheet.shelves.give(cell);
+    this.shown.length = 0;
+    this.sheet.finish(0);
     this.iconCache.clear();
     this.iconWaiters.clear();
     this.contentCache.clear();
-    this.labelGeometry?.dispose();
-    this.labelGeometry = undefined;
     this.labelSlots.length = 0;
     this.overflow = false;
     this.labelSlotPool.clear();
     this.activeLabels.clear();
+  }
+
+  dispose(): void {
+    this.remove();
+    this.canvas.removeEventListener('webglcontextrestored', this.repaint);
+    this.sheet.mesh.removeFromParent();
+    this.sheet.dispose();
   }
 }

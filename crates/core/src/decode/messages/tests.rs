@@ -5,9 +5,12 @@ mod motion;
 mod rpc;
 
 use super::super::decoder::Decoder;
-use super::super::observation::ObservationBody;
+use super::super::observation::{EmoteChange, ObservationBody};
 use super::super::test_helpers::*;
-use super::rpc::{METHOD_UPDATE_ITEM, METHOD_UPDATE_ITEM_CONTAINER};
+use super::rpc::{
+    METHOD_EMOTE_CANCEL, METHOD_EMOTE_START, METHOD_MODEL_STATE, METHOD_RPS_RESULT, METHOD_SIGNAL,
+    METHOD_SIGNAL_TEXT, METHOD_UPDATE_ITEM, METHOD_UPDATE_ITEM_CONTAINER,
+};
 use crate::test_fixtures::*;
 
 fn fixed32_field(field: u32, value: f32) -> Vec<u8> {
@@ -39,6 +42,14 @@ fn rpc_body(target: u64, method: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = target.to_le_bytes().to_vec();
     out.extend_from_slice(&method.to_le_bytes());
     out.extend_from_slice(payload);
+    out
+}
+
+/// Arguments of a `SignalFromServerEx` RPC.
+fn signal_body(signal: u32, text: &str, source: u64) -> Vec<u8> {
+    let mut out = signal.to_le_bytes().to_vec();
+    out.extend_from_slice(&convar_text(text));
+    out.extend_from_slice(&source.to_le_bytes());
     out
 }
 

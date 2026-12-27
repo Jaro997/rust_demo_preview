@@ -11,12 +11,14 @@ pub(crate) enum LaunchMode {
     Cli(Vec<OsString>),
     /// Run only the viewer server with these arguments.
     Serve(Vec<OsString>),
+    /// Answer the requests of the launcher page without a window.
+    Bridge,
 }
 
 /// Choose the launcher mode from process arguments.
 ///
-/// `--cli` or `--serve` counts only as the first argument after the executable. Any other
-/// position starts the desktop window.
+/// `--cli`, `--serve`, or `--rpc` counts only as the first argument after the executable.
+/// Any other position starts the desktop window.
 #[must_use]
 pub(crate) fn detect_launch_mode(args: &[OsString]) -> LaunchMode {
     if args.get(1).is_some_and(|arg| arg == "--cli") {
@@ -27,6 +29,9 @@ pub(crate) fn detect_launch_mode(args: &[OsString]) -> LaunchMode {
     }
     if args.get(1).is_some_and(|arg| arg == "--serve") {
         return LaunchMode::Serve(args[2..].to_vec());
+    }
+    if args.get(1).is_some_and(|arg| arg == "--rpc") {
+        return LaunchMode::Bridge;
     }
     LaunchMode::Gui
 }
@@ -72,6 +77,10 @@ mod tests {
         assert_eq!(
             detect_launch_mode(&args(&["launcher.exe", "--serve", "a", "b"])),
             LaunchMode::Serve(args(&["a", "b"]))
+        );
+        assert_eq!(
+            detect_launch_mode(&args(&["launcher.exe", "--rpc"])),
+            LaunchMode::Bridge
         );
     }
 

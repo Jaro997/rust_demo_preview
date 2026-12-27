@@ -334,6 +334,35 @@ pub struct SyncEvent {
     pub(crate) secondary_id: Req<U64Str>,
 }
 
+/// Animation signal event.
+///
+/// The game plays these signals on the model of an entity, for example an
+/// attack, a reload, or a gesture. Signals change no component.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SignalEvent {
+    /// Event time in milliseconds.
+    #[serde(rename = "tMs")]
+    pub(crate) t_ms: u64,
+    /// Contiguous event sequence number.
+    pub(crate) seq: u64,
+    /// Diagnostic source when present.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_source"
+    )]
+    pub(crate) source: Option<EventSource>,
+    /// Entity that plays the signal: a held weapon, a player, or an object.
+    pub(crate) entity: EntityKey,
+    /// Number of the signal in the `BaseEntity.Signal` enum of the game.
+    pub(crate) signal: u32,
+    /// Argument text; null when the game sends an empty one.
+    pub(crate) text: Req<String>,
+    /// `entity` when it is a player, or the player that holds it.
+    pub(crate) player: Req<EntityKey>,
+}
+
 /// Group message event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -433,6 +462,9 @@ pub enum Event {
     /// Per-entity sync sample.
     #[serde(rename = "sync.event")]
     Sync(SyncEvent),
+    /// Animation signal.
+    #[serde(rename = "signal.event")]
+    Signal(SignalEvent),
     /// Group message.
     #[serde(rename = "group.event")]
     Group(GroupEvent),
@@ -457,6 +489,7 @@ impl Event {
             Self::Convar(event) => event.t_ms,
             Self::Flags(event) => event.t_ms,
             Self::Sync(event) => event.t_ms,
+            Self::Signal(event) => event.t_ms,
             Self::Group(event) => event.t_ms,
             Self::Token(event) => event.t_ms,
             Self::Voice(event) => event.t_ms,
@@ -475,6 +508,7 @@ impl Event {
             Self::Convar(event) => event.seq,
             Self::Flags(event) => event.seq,
             Self::Sync(event) => event.seq,
+            Self::Signal(event) => event.seq,
             Self::Group(event) => event.seq,
             Self::Token(event) => event.seq,
             Self::Voice(event) => event.seq,
@@ -493,6 +527,7 @@ impl Event {
             Self::Convar(_) => "convar.event",
             Self::Flags(_) => "flags.event",
             Self::Sync(_) => "sync.event",
+            Self::Signal(_) => "signal.event",
             Self::Group(_) => "group.event",
             Self::Token(_) => "token.event",
             Self::Voice(_) => "voice.event",
@@ -511,6 +546,7 @@ impl Event {
             Self::Convar(event) => event.source.as_ref(),
             Self::Flags(event) => event.source.as_ref(),
             Self::Sync(event) => event.source.as_ref(),
+            Self::Signal(event) => event.source.as_ref(),
             Self::Group(event) => event.source.as_ref(),
             Self::Token(event) => event.source.as_ref(),
             Self::Voice(event) => event.source.as_ref(),
@@ -533,6 +569,7 @@ mod tests {
         r#"{"kind":"convar.event","tMs":0,"seq":0,"values":[]}"#,
         r#"{"kind":"flags.event","tMs":0,"seq":0,"targetId":"1","flags":0}"#,
         r#"{"kind":"sync.event","tMs":0,"seq":0,"targetId":"1","syncKind":0,"value":{"type":"raw","value":0},"secondaryId":null}"#,
+        r#"{"kind":"signal.event","tMs":0,"seq":0,"entity":"1:0","signal":0,"text":null,"player":null}"#,
         r#"{"kind":"group.event","tMs":0,"seq":0,"targetId":"1","token":0}"#,
         r#"{"kind":"token.event","tMs":0,"seq":0,"token":0}"#,
         r#"{"kind":"voice.event","tMs":0,"seq":0,"speakerId":"1","bytes":0,"file":null,"offset":null}"#,

@@ -32,6 +32,25 @@ pub struct Header {
     pub recorded_time: Option<i64>,
 }
 
+impl Header {
+    /// Start of the recording in seconds since the Unix epoch, when the header has
+    /// a sensible one.
+    ///
+    /// The game writes `DateTime.ToBinary()`: two bits for the kind, then the UTC
+    /// time in steps of 100 ns since the year 1. The clan times inside a
+    /// recording are UTC too, and they lie between its start and its end.
+    #[must_use]
+    pub fn recorded_unix(&self) -> Option<i64> {
+        const TICKS: i64 = 0x3FFF_FFFF_FFFF_FFFF;
+        const EPOCH_SECONDS: i64 = 62_135_596_800;
+        let seconds = (self.recorded_time? & TICKS) / 10_000_000 - EPOCH_SECONDS;
+        // Rust came out in 2013. Anything outside its lifetime is no date.
+        (1_356_998_400..4_102_444_800)
+            .contains(&seconds)
+            .then_some(seconds)
+    }
+}
+
 /// Unvalidated header fields collected from the wire.
 #[derive(Default)]
 struct RawHeader {

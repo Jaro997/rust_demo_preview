@@ -3,8 +3,8 @@
 import type { Phase } from './playback.ts';
 
 const PHASE_MESSAGES: Record<Phase, string> = {
-  open: 'Open a replay.', loading: 'Loading replay…', ready: 'Ready. Paused at 0.', playing: 'Playing',
-  paused: 'Paused', seeking: 'Seeking…', buffering: 'Buffering…', ended: 'End of replay.', error: 'Could not open replay.',
+  open: 'Open a demo.', loading: 'Loading the world…', ready: 'Ready. Paused at 0.', playing: 'Playing',
+  paused: 'Paused', seeking: 'Seeking…', buffering: 'Buffering…', ended: 'End of the demo.', error: 'Could not open the demo.',
 };
 
 /** Status line shown for a phase when the caller gives no reason. */

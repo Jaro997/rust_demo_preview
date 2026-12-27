@@ -7,8 +7,10 @@ import type { CullView } from './cullView.ts';
 import type { EntityVisual } from './entityVisual.ts';
 import type { LabelRows } from './labelRows.ts';
 import { LOAD_PRIORITY } from './loadQueue.ts';
+import type { SolidGrid } from './solids/solidGrid.ts';
 import type { AssetProvider } from './modelBatches.ts';
 import { WorldObjects } from './worldObjects.ts';
+import type { Footprints } from './world/grassMask.ts';
 
 /** Rows placed at once, and the time that one frame may spend on placing. */
 const PLACE_ROWS = 256;
@@ -65,12 +67,17 @@ export class EarlyBases {
   }
 
   /** The objects in the layer. */
+  get footprints(): Footprints | undefined { return this.world?.footprints; }
+
   get entities(): Iterable<EntityVisual> { return this.world?.entities ?? []; }
 
   /** The objects in the layer as label candidates. */
   get labelRows(): LabelRows | undefined { return this.world?.labelRows; }
 
   dropLabelRows(): void { this.world?.dropLabelRows(); }
+
+  /** The walls of the layer. */
+  get solids(): SolidGrid | undefined { return this.world?.solids; }
 
   add(rows: readonly EarlyEntity[]): void {
     for (const row of rows) {
@@ -163,7 +170,8 @@ export class EarlyBases {
     }
     for (const row of changed) this.placed.add(row.entity);
     for (const key of removed) this.placed.delete(key);
-    this.world.applyDelta({ ...NO_CHANGE, changed, removed });
+    // The time of these rows stands still, so nothing swings.
+    this.world.applyDelta({ ...NO_CHANGE, changed, removed }, NO_CHANGE.tMs, true);
   }
 
   private applyView(): void {
@@ -181,4 +189,4 @@ export class EarlyBases {
   }
 }
 
-const NO_CHANGE: AdvanceDelta = { tMs: 0, afterSeq: -1, changed: [], removed: [], endpoints: [], chat: [], activity: [] };
+const NO_CHANGE: AdvanceDelta = { tMs: 0, afterSeq: -1, changed: [], removed: [], endpoints: [], chat: [], activity: [], signals: [] };

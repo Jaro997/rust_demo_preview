@@ -39,11 +39,16 @@ const OWN_FILE: u32 = u32::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Prefab,
+    /// The objects of a file with meshes.
+    Model,
     Data,
+    Clip,
     Mesh,
     Texture,
     Material,
+    Sound,
     LodChain,
+    Text,
 }
 
 impl Kind {
@@ -52,9 +57,13 @@ impl Kind {
         Some(match id & 0xffff {
             1 => Self::Prefab,
             3 => Self::Data,
+            5 => Self::Model,
+            9 => Self::Clip,
+            12 => Self::Text,
             13 => Self::Mesh,
             14 => Self::Texture,
             15 => Self::Material,
+            16 => Self::Sound,
             26 => Self::LodChain,
             _ => return None,
         })
@@ -63,11 +72,15 @@ impl Kind {
     fn folder(self) -> &'static str {
         match self {
             Self::Prefab => "prefab",
+            Self::Model => "model",
             Self::Data => "data",
+            Self::Clip => "clip",
             Self::Mesh => "render-mesh",
             Self::Texture => "gpu-texture",
             Self::Material => "render-material",
+            Self::Sound => "audio-clip",
             Self::LodChain => "lod-chain",
+            Self::Text => "text",
         }
     }
 }
@@ -76,8 +89,9 @@ impl Kind {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Entry {
     pub(crate) guid: Guid,
-    /// Number of the asset among those with the same GUID.
-    number: i64,
+    /// Number of the asset among those with the same GUID. For a clip this is its
+    /// Unity file id.
+    pub(crate) number: i64,
     /// SHA-256 of the asset.
     key: [u8; 32],
     offset: u64,
@@ -107,10 +121,15 @@ pub(crate) struct Scan {
     pub(crate) prefabs: Vec<(String, Entry)>,
     /// Every chain of detail levels by its number.
     pub(crate) chains: HashMap<i64, Entry>,
+    /// The textures that the caller named, in its order.
+    pub(crate) textures: Vec<Option<Entry>>,
+    /// The data assets that the caller wanted, by lowercase path.
+    pub(crate) data: HashMap<String, Entry>,
 }
 
 /// An open asset store.
 pub(crate) struct Store {
+    /// The folder with the shards.
     content: PathBuf,
     index_path: PathBuf,
     index: File,
@@ -177,10 +196,15 @@ fn stamp_of(file: &File) -> std::io::Result<String> {
 impl Store {
     /// Open the store below `content`, the game's `data/content` folder.
     pub(crate) fn open(content: &Path) -> Result<Self> {
-        let index_path = content.join(INDEX_FILE);
+        Self::open_index(content, INDEX_FILE)
+    }
+
+    /// Open the store with this index file in a folder.
+    pub(crate) fn open_index(folder: &Path, index_file: &str) -> Result<Self> {
+        let index_path = folder.join(index_file);
         let index = File::open(&index_path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                GameFilesError::NoStore(content.to_path_buf())
+                GameFilesError::NoStore(folder.to_path_buf())
             } else {
                 GameFilesError::io(&index_path, error)
             }
@@ -209,14 +233,16 @@ impl Store {
         if entries > MAX_ENTRIES {
             return Err(GameFilesError::TooLarge("the asset index"));
         }
+        // The next table may start at a multiple of 16.
         let end = entries_at.checked_add(count * ENTRY_BYTES as u64);
-        if field(0x10) != length || end != Some(field(0x30)) || field(0x30) > length {
+        let gap = end.and_then(|end| field(0x30).checked_sub(end));
+        if field(0x10) != length || gap.is_none_or(|gap| gap >= 16) || field(0x30) > length {
             return Err(GameFilesError::Damaged(
                 "the asset index has another layout",
             ));
         }
         Ok(Self {
-            content: content.join("store"),
+            content: folder.join("store"),
             entries,
             entries_at,
             text_offsets_at: field(0x40),
@@ -290,13 +316,42 @@ impl Store {
 
     /// Read the whole index once.
     ///
-    /// This also collects the guides, without which [`Self::find`] finds nothing.
-    pub(crate) fn scan(&mut self) -> Result<Scan> {
-        const DAMAGED: GameFilesError = GameFilesError::Damaged("a path in the asset index");
+    /// `textures` are paths, in any case, of textures to look up on the way, and `data`
+    /// says which data assets the caller wants, by their lowercase path.
+    pub(crate) fn scan(&mut self, textures: &[&str], data: impl Fn(&str) -> bool) -> Result<Scan> {
         let mut scan = Scan {
             prefabs: Vec::new(),
             chains: HashMap::new(),
+            textures: vec![None; textures.len()],
+            data: HashMap::new(),
         };
+        self.walk(|entry, path| match entry.kind {
+            Some(Kind::LodChain) => drop(scan.chains.insert(entry.number, entry)),
+            Some(Kind::Prefab) => {
+                let path = String::from_utf8_lossy(path).into_owned();
+                scan.prefabs.push((path, entry));
+            }
+            Some(Kind::Texture) => {
+                let same = |wanted: &&str| path.eq_ignore_ascii_case(wanted.as_bytes());
+                if let Some(index) = textures.iter().position(same) {
+                    scan.textures[index] = Some(entry);
+                }
+            }
+            Some(Kind::Data) => {
+                let path = String::from_utf8_lossy(path).to_lowercase();
+                if data(&path) {
+                    scan.data.insert(path, entry);
+                }
+            }
+            _ => {}
+        })?;
+        Ok(scan)
+    }
+
+    /// Hand every entry of a known kind and its path to `each`. This also collects the
+    /// guides, without which [`Self::find`] finds nothing.
+    pub(crate) fn walk(&mut self, mut each: impl FnMut(Entry, &[u8])) -> Result<()> {
+        const DAMAGED: GameFilesError = GameFilesError::Damaged("a path in the asset index");
         let mut guides = Vec::with_capacity(self.entries.div_ceil(GUIDE_STEP));
         let mut at = 0;
         while at < self.entries {
@@ -314,29 +369,20 @@ impl Store {
             let own = records.as_chunks::<ENTRY_BYTES>().0;
             guides.extend(own.iter().step_by(GUIDE_STEP).map(|record| order(record)));
             for (index, record) in own.iter().enumerate() {
-                let Some(entry) = Entry::parse(record) else {
+                let Some(entry) = Entry::parse(record).filter(|entry| entry.kind.is_some()) else {
                     continue;
                 };
-                match entry.kind {
-                    Some(Kind::LodChain) => drop(scan.chains.insert(entry.number, entry)),
-                    Some(Kind::Prefab) => {
-                        let from = index_at(&offsets, index * 4).ok_or(DAMAGED)?;
-                        let to = index_at(&offsets, index * 4 + 4).ok_or(DAMAGED)?;
-                        let path = from
-                            .checked_sub(first)
-                            .zip(to.checked_sub(first))
-                            .and_then(|(from, to)| text.get(from..to))
-                            .ok_or(DAMAGED)?;
-                        scan.prefabs
-                            .push((String::from_utf8_lossy(path).into_owned(), entry));
-                    }
-                    _ => {}
-                }
+                let path = || {
+                    let from = index_at(&offsets, index * 4)?.checked_sub(first)?;
+                    let to = index_at(&offsets, index * 4 + 4)?.checked_sub(first)?;
+                    text.get(from..to)
+                };
+                each(entry, path().ok_or(DAMAGED)?);
             }
             at += count;
         }
         self.guides = guides;
-        Ok(scan)
+        Ok(())
     }
 
     fn shard(&self, kind: Kind, shard: u32) -> Result<Arc<File>> {

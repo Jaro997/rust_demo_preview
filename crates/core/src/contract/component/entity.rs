@@ -150,6 +150,15 @@ pub(crate) struct ResourceComponent {
     pub(crate) health: Req<F32>,
 }
 
+/// Time of the day in the game. One entity of the server holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct EnvironmentComponent {
+    /// Milliseconds of the game's clock since midnight.
+    pub(crate) day_ms: u32,
+}
+
+impl Component for EnvironmentComponent {}
 impl Component for NetworkComponent {}
 impl Component for TransformComponent {
     fn validate(&self, path: &str, _context: ComponentContext) -> Result<(), ContractError> {

@@ -1,7 +1,7 @@
 //! Terrain resampling and surface bake.
 //!
-//! `bake_terrain` resamples the height layer to the mesh grid and renders the
-//! PNG surface.
+//! `bake_terrain` resamples the height layer to the mesh grid, renders the PNG
+//! surface, and packs the ground part.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,8 +13,10 @@ use crate::demo::Header;
 use crate::limits::{MAX_BAKE_SIDE, MAX_LAYER_SIDE, MAX_MESH_RES, MAX_SOURCE_RES, MAX_WORLD_SIZE};
 
 use super::decor::select_decor;
+use super::ground::{GroundSource, pack_ground};
 use super::map_file::{Layers, MapError, decode_map};
 use super::map_identity::read_map_identity;
+use super::map_path::MapPath;
 use super::palette::{BIOME_TINTS, SPLAT_COLORS};
 use super::png::png_rgb;
 use super::surface::{ChannelGrid, SurfaceBake, Taps, bake_surface, mix};
@@ -224,12 +226,18 @@ fn terrain_metadata(size: u32, width: usize, res: usize) -> TerrainMetadata {
     }
 }
 
-/// Bake local layer bytes into a color surface and a height mesh.
+/// Turn local layer bytes into the typed grids of a bake and pass them to `work`.
 ///
 /// Every grid length is checked before the bake copies anything, and each raw
 /// layer is freed as soon as its typed grid exists. The splat and biome bytes
-/// stay borrowed until the surface is painted.
-pub(crate) fn bake_terrain(size: u32, mut layers: Layers) -> Result<Terrain, MapError> {
+/// stay borrowed until the surface is painted. `pixels` replaces the resolution
+/// that fits the map.
+fn with_grids<T>(
+    size: u32,
+    mut layers: Layers,
+    pixels: Option<usize>,
+    work: impl FnOnce(&SurfaceBake<'_>) -> Result<T, MapError>,
+) -> Result<T, MapError> {
     if size == 0 || size > MAX_WORLD_SIZE {
         return Err(MapError::WorldSize {
             size,
@@ -292,26 +300,67 @@ pub(crate) fn bake_terrain(size: u32, mut layers: Layers) -> Result<Terrain, Map
         )?),
         _ => None,
     };
-
-    let bake = SurfaceBake {
-        res,
+    work(&SurfaceBake {
+        res: pixels.unwrap_or(res),
         height_side,
         heights: &height_grid,
         topo: topo.as_ref().map(|(side, grid)| (grid.as_slice(), *side)),
         water: water.as_ref().map(|(side, grid)| (grid.as_slice(), *side)),
         splat,
         biome,
-    };
-    let surface = png_rgb(&bake_surface(&bake), res, res)?;
-    let mesh = bake_mesh(&height_grid, height_side);
-    let metadata = terrain_metadata(size, height_side.min(MAX_MESH_RES), res);
-    let surface_size = (metadata.surface_width, metadata.surface_height);
-    Ok(Terrain {
-        metadata,
-        heights: mesh,
-        surface,
-        surface_size,
-        warnings: Vec::new(),
+    })
+}
+
+/// Bake local layer bytes and paths into a color surface, a height mesh, and
+/// the ground part.
+pub(crate) fn bake_terrain(
+    size: u32,
+    layers: Layers,
+    paths: &[MapPath],
+) -> Result<Terrain, MapError> {
+    with_grids(size, layers, None, |bake| {
+        let (surface, ground) = rayon::join(
+            || png_rgb(&bake_surface(bake), bake.res, bake.res),
+            || {
+                pack_ground(&GroundSource {
+                    world_size: size,
+                    heights: (bake.heights, bake.height_side),
+                    water: bake.water,
+                    topology: bake.topo,
+                    splat: bake.splat.as_ref(),
+                    biome: bake.biome.as_ref(),
+                    paths,
+                })
+            },
+        );
+        let metadata = terrain_metadata(size, bake.height_side.min(MAX_MESH_RES), bake.res);
+        Ok(Terrain {
+            surface_size: (metadata.surface_width, metadata.surface_height),
+            metadata,
+            heights: bake_mesh(bake.heights, bake.height_side),
+            surface: surface?,
+            ground: Some(ground),
+            warnings: Vec::new(),
+        })
+    })
+}
+
+/// Small picture of a map file as a PNG with `side` pixels on each edge.
+///
+/// North is up. This skips everything that only the 3D view needs.
+///
+/// # Errors
+///
+/// Returns [`MapError`] on unreadable map bytes or a `side` outside 1 to 1024.
+pub fn map_picture(map_path: &Path, side: usize) -> Result<Vec<u8>, MapError> {
+    if !(1..=1024).contains(&side) {
+        return Err(MapError::Terrain("the picture side must be 1 to 1024"));
+    }
+    let data = decode_map(map_path)?;
+    with_grids(data.size, data.layers, Some(side), |bake| {
+        let south_up = bake_surface(bake);
+        let rows: Vec<&[u8]> = south_up.chunks_exact(side * 3).rev().collect();
+        png_rgb(&rows.concat(), side, side)
     })
 }
 
@@ -352,8 +401,14 @@ pub fn prepare(header: &Header, map_path: &Path) -> Result<PreparedMap, MapError
     );
     let data = data?;
     check_world_size(data.size, header)?;
-    let mut terrain = bake_terrain(data.size, data.layers)?;
+    let mut terrain = bake_terrain(data.size, data.layers, &data.paths.paths)?;
     terrain.warnings.extend(warning);
+    if data.paths.dropped > 0 {
+        terrain.warnings.push(format!(
+            "{} road(s), rail(s), river(s), or power line(s) of the map could not be read.",
+            data.paths.dropped
+        ));
+    }
     let decor = select_decor(&data.placements, &mut terrain.warnings);
     Ok(PreparedMap {
         terrain: Arc::new(terrain),

@@ -6,6 +6,7 @@
 //! stream does. A demo can hold more than a gigabyte, so few stay open. A pack
 //! file needs no decode: the viewer reads its blocks through the session.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,8 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 use crate::keep::MapKeeper;
-use crate::state::find_demo;
+use crate::limits::readable;
+use crate::state::{Recording as KnownRecording, find_demo};
 
 /// Demos that can be open at the same time.
 const MAX_SESSIONS: usize = 2;
@@ -179,6 +181,10 @@ impl Folders {
 /// Every open demo, and the folders that new ones come from.
 pub(crate) struct LiveSessions {
     folders: Mutex<Folders>,
+    /// File of any folder that the person chose last. The page knows only its name.
+    opened: Mutex<Option<PathBuf>>,
+    /// What the launcher knows about each file of the folders, by file name.
+    recordings: Mutex<HashMap<String, KnownRecording>>,
     open: Mutex<Open>,
     keeper: Arc<MapKeeper>,
 }
@@ -217,6 +223,8 @@ impl LiveSessions {
     pub(crate) fn new(demo_dir: PathBuf, maps: MapSettings) -> Self {
         Self {
             folders: Mutex::new(Folders::new(demo_dir, maps)),
+            opened: Mutex::default(),
+            recordings: Mutex::default(),
             open: Mutex::default(),
             keeper: Arc::default(),
         }
@@ -246,6 +254,44 @@ impl LiveSessions {
         self.folders().pack_dir = Some(pack_dir.to_path_buf());
     }
 
+    /// Choose a file of any folder. Its name then wins over the files of the folders.
+    pub(crate) fn set_opened(&self, path: Option<PathBuf>) {
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) = path;
+    }
+
+    /// The chosen file, when it has this name.
+    fn opened(&self, name: &str) -> Option<PathBuf> {
+        let opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = opened.as_ref()?;
+        (path.file_name()? == name).then(|| path.clone())
+    }
+
+    /// True when this name means the chosen file.
+    pub(crate) fn is_opened(&self, name: &str) -> bool {
+        self.opened(name).is_some()
+    }
+
+    /// Take the recording behind each file name.
+    pub(crate) fn set_recordings(&self, recordings: HashMap<String, KnownRecording>) {
+        *self
+            .recordings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = recordings;
+    }
+
+    /// Explosions and deaths of a demo or a converted demo, once it was read.
+    pub(crate) fn overview(&self, name: &str) -> Option<serde_json::Value> {
+        if self.is_opened(name) {
+            return None;
+        }
+        let recordings = self.recordings.lock();
+        let recordings = recordings.unwrap_or_else(PoisonError::into_inner);
+        let recording = recordings.get(name)?.clone();
+        // The file is read outside the lock.
+        drop(recordings);
+        recording.events()
+    }
+
     /// Result of the last map copy, or empty text.
     pub(crate) fn copy_note(&self) -> String {
         self.keeper.note()
@@ -260,16 +306,17 @@ impl LiveSessions {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Open a demo or a pack file of the launcher's folders by its file name.
+    /// Open the chosen file, or a demo or a pack file of the launcher's folders, by
+    /// its file name.
     pub(crate) fn open_named(self: &Arc<Self>, name: &str) -> Result<String, LiveError> {
         let path = self
-            .folders()
-            .find(name)
+            .opened(name)
+            .or_else(|| self.folders().find(name))
             .ok_or_else(|| LiveError::NotFound(name.to_owned()))?;
         if !is_pack(&path) {
             return self.reserve()?.open_file(&path);
         }
-        let failed = |error: &dyn std::fmt::Display| LiveError::Demo(error.to_string());
+        let failed = |error: &dyn std::fmt::Display| LiveError::Demo(readable(&error.to_string()));
         let pack = PackFile::open(&path).map_err(|error| failed(&error))?;
         if pack.is_playable() {
             let file = File::open(&path).map_err(|error| failed(&error))?;
@@ -387,7 +434,7 @@ impl Slot {
     }
 
     fn add(self, replay: Result<LiveReplay, impl std::fmt::Display>) -> Result<String, LiveError> {
-        let replay = replay.map_err(|error| LiveError::Demo(error.to_string()))?;
+        let replay = replay.map_err(|error| LiveError::Demo(readable(&error.to_string())))?;
         let id = random_id().ok_or_else(|| LiveError::Demo("no random numbers".to_owned()))?;
         self.owner
             .open()

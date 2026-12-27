@@ -37,10 +37,12 @@ pub(super) struct Request {
     pub(super) origin: Option<String>,
     pub(super) fetch_site: Option<String>,
     pub(super) if_none_match: Option<String>,
+    /// Key of a page that wants a WebSocket.
+    pub(super) socket_key: Option<String>,
     /// Announced body size; `None` when the request has no valid one.
     pub(super) content_length: Option<u64>,
     /// Body bytes that arrived with the headers.
-    body_start: Vec<u8>,
+    pub(super) body_start: Vec<u8>,
 }
 
 /// Request methods that the server answers.
@@ -185,6 +187,7 @@ fn parse_request(head: &str) -> Option<Request> {
     let mut origin = None;
     let mut fetch_site = None;
     let mut if_none_match = None;
+    let mut socket_key = None;
     let mut content_length = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -202,6 +205,8 @@ fn parse_request(head: &str) -> Option<Request> {
             fetch_site = Some(value);
         } else if name.eq_ignore_ascii_case("if-none-match") {
             if_none_match = Some(value);
+        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+            socket_key = Some(value);
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return None;
@@ -219,6 +224,7 @@ fn parse_request(head: &str) -> Option<Request> {
         origin,
         fetch_site,
         if_none_match,
+        socket_key,
         content_length,
         body_start: Vec::new(),
     })

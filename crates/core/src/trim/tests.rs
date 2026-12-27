@@ -101,6 +101,35 @@ fn rpc_body(target: u64) -> Vec<u8> {
     out
 }
 
+/// An `OnModelState` RPC with a flag word.
+fn model_state_body(target: u64, flags: u8) -> Vec<u8> {
+    let mut out = target.to_le_bytes().to_vec();
+    out.extend_from_slice(&1_779_218_792_u32.to_le_bytes());
+    out.extend_from_slice(&[0x58, flags]);
+    out
+}
+
+/// A `SignalFromServerEx` RPC without text.
+fn signal_body(target: u64) -> Vec<u8> {
+    let mut out = target.to_le_bytes().to_vec();
+    out.extend_from_slice(&2_406_343_387_u32.to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    out
+}
+
+/// A `Client_StartGesture` or `Client_RemoteCancelledGesture` RPC.
+fn emote_body(target: u64, id: Option<u32>) -> Vec<u8> {
+    let method = if id.is_some() {
+        2_929_871_358_u32
+    } else {
+        2_884_948_651
+    };
+    let mut out = target.to_le_bytes().to_vec();
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend(id.map(u32::to_le_bytes).into_iter().flatten());
+    out
+}
+
 fn convar_body() -> Vec<u8> {
     vec![1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'b']
 }
@@ -394,6 +423,16 @@ fn synthetic_baseline_keeps_only_the_last_absolute_sample_per_network() {
     recs.extend(frame(410, 163, &flags_body(8, 0x04)));
     recs.extend(frame(420, 168, &sync_body(8, 4.0)));
     recs.extend(frame(430, 150, &last9));
+    // Of the RPCs, a model state is an absolute sample, and a signal is no state.
+    recs.extend(frame(440, 149, &model_state_body(9, 1)));
+    recs.extend(frame(450, 149, &rpc_body(9)));
+    recs.extend(frame(460, 149, &signal_body(9)));
+    recs.extend(frame(470, 149, &model_state_body(9, 5)));
+    // The last cancel ends a looped emote that an entity packet can hold.
+    recs.extend(frame(480, 149, &emote_body(9, None)));
+    recs.extend(frame(490, 149, &emote_body(9, Some(7))));
+    recs.extend(frame(500, 149, &emote_body(9, None)));
+    recs.extend(frame(510, 149, &emote_body(9, Some(7))));
     recs.extend(frame(2000, 148, &[1, 2, 3, 4]));
     recs.extend(frame(9000, 148, &[5, 6, 7, 8]));
     let src = write_src(&d, "samples.dem", &demo(&recs));
@@ -411,6 +450,9 @@ fn synthetic_baseline_keeps_only_the_last_absolute_sample_per_network() {
         (145, entities_body(9)),
         (150, last8),
         (150, last9),
+        (149, rpc_body(9)),
+        (149, model_state_body(9, 5)),
+        (149, emote_body(9, None)),
         (163, flags_body(8, 0x04)),
         (168, sync_body(8, 4.0)),
         (163, flags_body(9, 0x02)),
@@ -423,8 +465,9 @@ fn synthetic_baseline_keeps_only_the_last_absolute_sample_per_network() {
         .collect();
     assert_eq!(
         baseline, expected,
-        "each live network keeps its last position, flags, and sync sample"
+        "each live network keeps its last position, model state, emote cancel, flags, and sync"
     );
+    assert_eq!(rows.len(), expected.len() + 2, "no signal is replayed");
 }
 
 #[test]

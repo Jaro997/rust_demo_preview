@@ -94,7 +94,7 @@ pub(crate) fn chat_args(demo: &Path, output: &Path) -> Vec<OsString> {
 #[must_use]
 pub(crate) fn trim_args(
     demo: &Path,
-    output_dir: &Path,
+    output: &Path,
     start_ms: Option<u64>,
     end_ms: Option<u64>,
     style: TrimStyle,
@@ -103,7 +103,7 @@ pub(crate) fn trim_args(
         OsString::from("trim"),
         demo.as_os_str().to_os_string(),
         OsString::from("-o"),
-        output_dir.as_os_str().to_os_string(),
+        output.as_os_str().to_os_string(),
         OsString::from("--style"),
         OsString::from(style.as_str()),
     ];
@@ -133,6 +133,30 @@ pub(crate) fn fetch_args(out_dir: &Path) -> Vec<OsString> {
         OsString::from("--progress"),
         OsString::from("json"),
     ]
+}
+
+/// Build args for the summary of one demo or converted demo.
+#[must_use]
+pub(crate) fn summary_args(input: &Path, output: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from("summary")];
+    args.push(input.as_os_str().to_os_string());
+    args.push(OsString::from("-o"));
+    args.push(output.as_os_str().to_os_string());
+    args.push(OsString::from("--progress"));
+    args.push(OsString::from("json"));
+    args
+}
+
+/// Build args for the small picture of one map file.
+#[must_use]
+pub(crate) fn map_picture_args(map: &Path, output: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from("map-picture")];
+    args.push(map.as_os_str().to_os_string());
+    args.push(OsString::from("-o"));
+    args.push(output.as_os_str().to_os_string());
+    args.push(OsString::from("--progress"));
+    args.push(OsString::from("json"));
+    args
 }
 
 /// Validated trim window in exact milliseconds.
@@ -208,7 +232,8 @@ mod tests {
 
     use super::{
         TrimWindow, chat_args, cli_command, export_batch_args, fetch_args, format_seconds_label,
-        parse_seconds, players_args, trim_args, validate_trim_timestamps,
+        map_picture_args, parse_seconds, players_args, summary_args, trim_args,
+        validate_trim_timestamps,
     };
     use crate::launch::{LaunchMode, detect_launch_mode};
     use crate::wire::TrimStyle;
@@ -337,6 +362,8 @@ mod tests {
             ),
             trim_args(demo, output, None, None, TrimStyle::Simple),
             fetch_args(output),
+            summary_args(demo, output),
+            map_picture_args(demo, output),
         ];
         for args in commands {
             // Run the same path that the launcher uses: build the child

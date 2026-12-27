@@ -1,0 +1,45 @@
+/* ---------------------- top of the page ---------------------- */
+
+/* What comes and goes with the mouse. */
+.fades { transition: opacity 120ms; }
+.quiet .fades { opacity: 0; visibility: hidden; transition: opacity 120ms, visibility 0s 120ms; }
+@media (prefers-reduced-motion: reduce) {
+  .fades,
+  .quiet .fades { transition: none; }
+}
+
+/* One row of 28 px. The keys stand in the titles, in the hints, and in the F1 sheet. */
+.corner-buttons { position: fixed; z-index: 11; left: var(--edge); right: var(--edge); top: var(--edge); display: flex; gap: 6px; pointer-events: none; }
+.corner-buttons .btn { height: 28px; padding: 0 9px; pointer-events: auto; }
+.corner-gap { flex: 1; }
+/* These buttons reach the edge of the screen. */
+.corner-buttons .btn::before { content: ""; position: absolute; inset: calc(-1px - var(--edge)) -4px -1px; }
+.corner-buttons .btn:first-child::before { left: calc(-1px - var(--edge)); }
+.corner-buttons .btn:last-child::before { right: calc(-1px - var(--edge)); }
+
+/* Whose view it is, exactly in the middle, and the three cameras beside it, with the same
+   width on both sides. All sizes are fixed, and only the name gets shorter. */
+.view-bar { position: fixed; z-index: 11; top: var(--edge); left: calc(50% - 192px); height: 28px; display: grid; grid-template-columns: 96px 192px 53px 43px; white-space: nowrap; }
+.view-bar button { position: relative; }
+.view-bar button::before { content: ""; position: absolute; inset: calc(-1px - var(--edge)) 0 0; }
+.view-bar button:hover { background-color: #1c1f25; }
+
+.camera-button { font-size: 12px; font-weight: 600; color: var(--text-dim); background: var(--panel); border: 1px solid var(--line-soft); border-left: none; }
+.camera-button:first-child { border: 1px solid var(--line-soft); border-right: none; }
+.camera-button:hover { color: var(--text); }
+.view-bar .camera-button[aria-pressed="true"] { color: var(--ink); background: var(--fill); border-color: var(--fill); }
+
+.view-line { display: flex; }
+.view-line.gone { border-color: var(--hurt); }
+.view-side { flex: none; width: 19px; color: var(--text-dim); }
+.view-side button { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.view-side button:hover { color: var(--text); }
+.view-text,
+.view-back { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; padding: 0 3px; }
+.view-line .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.view-word { position: relative; top: 1px; flex: none; font-size: 12px; color: var(--text-dim); }
+.view-of { flex: none; font-weight: 600; }
+.view-word + .name { margin-left: 5px; }
+.name + .view-word { margin-left: 7px; }
+.view-back { padding: 0 8px; }
+.view-back kbd { flex: none; margin-left: 8px; }

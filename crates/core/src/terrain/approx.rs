@@ -309,7 +309,7 @@ fn build(world: u32, points: &[Ground]) -> Result<PreparedMap, MapError> {
     let (splat, biome) = paint(world, side, &heights, &ground);
     layers.insert("splat", splat);
     layers.insert("biome", biome);
-    let mut terrain = bake_terrain(world, layers)?;
+    let mut terrain = bake_terrain(world, layers, &[])?;
     let reach = if whole_map {
         "Heights between plants are estimates."
     } else {

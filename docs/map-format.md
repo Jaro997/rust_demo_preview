@@ -5,8 +5,9 @@ paint on it (grass, sand, snow, roads, water), and the position of every fixed o
 rocks, monuments, and cliffs. A game client downloads the map from the server before it joins.
 
 A `.dem` recording does not contain the map. It only names it. To draw the ground under a
-replay, the parser finds the same `.map` file, reads it, and bakes two things into the
-`.rustreplay` archive: a height grid and a color image. It also copies the positions of some
+replay, the parser finds the same `.map` file, reads it, and bakes three things into the replay
+file: a height grid, a color image, and the [ground part](#ground-part), which says what the ground
+is made of and where water, roads, and rivers are. It also copies the positions of some
 map objects so that the viewer can draw them. When no map file can be found, it rebuilds an
 approximate ground from the trees that the recording lists.
 
@@ -97,7 +98,7 @@ The parser looks for the map in this order (`crates/assets/src/map.rs`):
 2. **The cache:** `<cache dir>\<key>.map`. When its map checksum differs from the header, a
    proven map from step 3 or 4 is used instead.
 3. **Map folders:** every folder given with `--maps-dir`, and the `maps` folder next to the folder
-   of the demo. The launcher passes its **Maps Folder** setting.
+   of the demo. The launcher passes its **Maps folder** setting.
 4. **Installed Rust clients:** the game keeps each map that it loads from a server in
    `steamapps\common\Rust\maps`. The parser finds all Steam libraries through the registry and
    `libraryfolders.vdf`, and looks at `Rust` and `RustStaging`. `--no-game-maps` turns this and the
@@ -211,6 +212,7 @@ The joined block data is one protobuf message:
 | 1 | varint | World size in metres. Required, once, 1 through 100,000 (`MAX_WORLD_SIZE`) |
 | 2 | length-delimited | One layer. Repeated |
 | 3 | length-delimited | One prefab placement. Repeated |
+| 4 | length-delimited | One path. Repeated |
 
 - Only wire types 0, 1, 2, and 5 are accepted. Field number 0 is rejected.
 - Unknown fields are skipped. A known field with the wrong wire type is rejected.
@@ -257,6 +259,31 @@ A placement puts one fixed object on the map.
 - The map does not record the order in which to apply the three rotation angles. The viewer
   applies them in YXZ order, which is not verified.
 
+### Paths
+
+A path is a road, a rail line, a river, or a power line. It is a list of points, a few metres apart.
+
+| Field | Wire type | Meaning |
+| --- | --- | --- |
+| 1 | length-delimited | Name: strict UTF-8, for example `Road 12`. The first word names the kind: `Road`, `Rail`, `River`, or `Powerline` |
+| 5 | fixed32 | Width in metres. Missing means zero, as for power lines |
+| 14 | varint | Topology bits that the path paints |
+| 15 | length-delimited | One node: a vector like the position of a placement. Repeated |
+| 16 | varint | Order of size: 0 for the ring road, 1 for a side road, 2 for a trail |
+
+- The other fields hold more widths, fades, and flags of the game. The parser skips them.
+- A path with another name takes its kind from the `road`, `rail` (bit 19), or `river` topology bit.
+  Without one, it is skipped.
+- A path is closed when it has at most 1.5 times as much space between its last and first node as
+  between its first two, and at least 4 nodes. The file has flags for the start and the end, but
+  they are also set on lines with ends that are far apart.
+- A path that breaks a rule is left out, and the bake adds a warning. The rest of the map is still
+  used. The rules: the wire types above, at least 2 nodes, a width from 0 to 1,000 m, and node
+  values of at most 100,000 m. The map keeps at most 4,096 paths (`MAX_GROUND_PATHS`) with 200,000
+  nodes (`MAX_GROUND_NODES`).
+
+Four maps of 5,000 m have 83 to 134 paths with up to 12,208 nodes.
+
 ### Layer data
 
 Each layer is a square grid. Rows go along Z and columns along X.
@@ -290,9 +317,8 @@ The chosen side is at most 8,192.
 
 ## How the parser bakes the terrain
 
-The code is in `crates/core/src/terrain/bake.rs` and `surface.rs`. The bake makes the three
-terrain files of the archive (see `replay-format.md`, section "Terrain") and the decor
-list.
+The code is in `crates/core/src/terrain/bake.rs`, `surface.rs`, and `ground.rs`. The bake makes the
+four terrain files of the archive (see `replay-format.md`, section "Terrain") and the decor list.
 
 ### Heights
 
@@ -340,14 +366,82 @@ filtering:
 The image is painted in bands of 64 rows (`BAND_ROWS`) on all CPU cores, and it is saved as an
 8-bit RGB PNG in `terrain/surface.png`.
 
+### Ground part
+
+The color image is flat paint. The ground part holds what the paint was made of, so that the viewer
+can draw real materials, water, and roads. It is one binary file, `terrain/ground.bin`. Files from
+before it do not have it, and they still open; the viewer then guesses the ground from the color
+image (`demo_viewer/src/replay/groundFromSurface.ts`).
+
+All numbers are little-endian. Every grid is square, with rows along Z and columns along X.
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | 4 bytes | `RDPG` |
+| 4 | `u32` | Version, 1. A reader rejects any other |
+| 8 | `u32` | World size in metres |
+| 12 | `u32` | Side of the height grid, 2 to 2,049 (`MAX_GROUND_HEIGHT_SIDE`) |
+| 16 | `u32` | Side of the splat grid, 1 to 2,048 (`MAX_GROUND_SPLAT_SIDE`) |
+| 20 | `u32` | Side of the biome grid, 1 to 512 (`MAX_GROUND_BIOME_SIDE`) |
+| 24 | `u32` | Side of the water grid, 2 to 1,025 (`MAX_GROUND_WATER_SIDE`) |
+| 28 | `u32` | Number of paths, up to 4,096 |
+| 32 | `u32` | Number of nodes of all paths together, up to 200,000 |
+| 36 | `u32` | Zero |
+| 40 | `f64` | `HEIGHT_SCALE` |
+| 48 | `f64` | `HEIGHT_OFFSET` |
+
+These parts follow without a gap, and the file ends after the last one:
+
+| Part | Bytes | Content |
+| --- | --- | --- |
+| Heights | 2 × side² | `i16`, metres as for the [height layer](#heights), packed as differences |
+| Splat | 4 × side² | Four planes. A byte holds two weights of 0 to 15: dirt and snow, sand and rock, grass and forest, stones and gravel, with the first one in the low bits |
+| Biome | 4 × side² | Four planes of `u8` weights: arid, temperate, tundra, arctic |
+| Water | 2 × side² | `i16` level of the water surface, on the scale of the heights, packed as differences. -32,768 means no water |
+| Path records | 12 × paths | `u8` kind (0 road, 1 rail, 2 river, 3 power line), `u8` order of size, `u8` 1 when closed, `u8` zero, `f32` width in metres, `u32` number of nodes |
+| Path nodes | 12 × nodes | `f32` x, y, and z in metres, in the order of the records |
+
+**Differences.** A height or water sample is stored as its difference from `left + up - corner`, the
+three samples before it. A sample outside the grid counts as zero, and the sums wrap at 16 bits. The
+difference `d` is written as `(d << 1) ^ (d >> 15)`. All low bytes come first, then all high bytes.
+Gzip and DEFLATE then find much more to save.
+
+**Weights.** The eight splat weights of a texel add up to exactly 15. The biome weights add up to at
+most 255, and the rest is jungle. A map without the layer gets one texel of grass, or of temperate.
+
+**Grids.** The outer height and water samples lie on the border of the world; splat and biome are
+texels that cover it. A grid of the map that is larger is reduced: heights with bilinear filtering,
+and weights to the mean of the area. On a map of 5,000 m, a height sample covers 2.4 m, a splat texel
+2.4 m, a biome texel 9.8 m, and a water sample 4.9 m.
+
+**Water.** The map stores the level of rivers and lakes in its `water` layer. The rules are in
+`crates/core/src/terrain/ground/water.rs`:
+
+1. A cell where the water layer is above the ground has that level.
+2. Ground below 0 m is sea when it is connected to the border of the world, or to a cell with the
+   `ocean` topology bit. Its level is 0 m. Other low ground, such as the pit of a monument, is dry.
+3. When the grid is reduced, a sample is wet when it or one of the eight finer samples around it is
+   wet, and it takes the level of the nearest one. So a narrow river stays whole.
+4. Water goes on for 3 cells under its shore. The shore line is then where the ground rises above the
+   water, and not the edge of a cell. A cell under the shore is lower than all dry ground around it,
+   so no water shows in a hollow beside a river.
+
+The part takes about 28 MB for a map of 5,000 m: 5.5 MB more in a `.rustpack`, and 7.7 MB more in a
+`.rustreplay`, which compresses faster and less. The viewer unpacks it in about 60 ms.
+[Approximate terrain](#approximate-terrain) has the part too, without rivers and paths.
+
 ### Decor
 
-The viewer has models for 64 kinds of small map objects, all under the game folder
-`assets/bundled/prefabs/autospawn/decor/`. The bake keeps the placements whose prefab ID is in
-that list and puts them in the `decor` list of the manifest. It keeps at most 11,000
-placements, so that the manifest stays under its 4 MiB limit. When it drops placements, it adds a
-warning. The list of IDs is in `crates/core/src/terrain/decor.rs`. It comes from the pinned
-prefab catalog in `crates/core/data/prefabs.json`.
+The bake keeps every placement that can show something and puts it in the `decor` list of the manifest:
+rocks, monuments, tunnels, power poles, roadside places, and what the map's maker placed. It leaves out 195
+prefabs without a visible mesh, such as sounds, spawners, and triggers. Their IDs are in
+`crates/core/src/terrain/decor.rs`, taken from the installed game; an ID that nobody knows stays in the list.
+
+It keeps at most 11,000 placements, so that the manifest stays under its 4 MiB limit. Monuments and other
+landmarks go first, then rocks and places, then small props. When it drops placements, it adds a warning.
+
+The viewer shows a placement when the installed game or the downloaded set has a model for it, and
+nothing otherwise. Without the game, that is 64 kinds of rocks and cliffs.
 
 ### Color tables
 
@@ -450,7 +544,8 @@ plants stand on the ground. That gives 35,000 to 130,000 ground heights per map.
    forest. Each cell takes the biome of the nearest plant. Low ground becomes beach.
 
 The result goes through the same bake as a real map. The manifest gets a coverage warning that
-starts with `Approximate terrain:`, and the viewer shows a **Terrain: approximate** row.
+starts with `Approximate terrain:`, and the viewer says so
+in the tab **Demo** of its settings.
 
 Accuracy against the real maps, over all land and within 50 m of the players in the recording. Each
 row uses only the demo itself:
@@ -468,7 +563,7 @@ With the other local demos of the map, w54 improves to 0.34 m and 2.2 m (3 more 
 0.58 m and 3.2 m (10 more demos). The real maps were used only to measure, never to rebuild.
 
 The largest errors are at monuments, rivers, cliffs, and lakes, where no plants grow. Roads,
-rivers, rocks, and decor are missing. Players and buildings keep their true positions, so they can
+rivers, rocks, and decor are missing, also in the ground part. Players and buildings keep their true positions, so they can
 float above the ground or sink into it. About 4% of the standing players are off by more than
 0.5 m, and 1% by more than 1 m.
 
@@ -506,5 +601,9 @@ These parts are reverse-engineered and not checked against a game source:
   colors, the biome tints, the topology bits, and the line and water colors. The bake density
   and thresholds are project choices, not game values. The terrain in the viewer is an
   approximation of the game's terrain, not a copy.
+- The path fields. Their meaning comes from the values in real files.
+- The pits of monuments are taken as dry because they have no `ocean` bit. That was seen on four maps.
+- The ground part does not hold the `alpha` layer, so holes in the ground, such as the entrance of a
+  cave, are closed.
 - Block flag bit 1. The parser accepts it, but no source records its meaning.
 - The order of the Euler angles of prefab placements. The map does not record it.

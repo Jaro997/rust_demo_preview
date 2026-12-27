@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::run::{BatchState, TaskJob};
 use super::{DemoTask, JobEvent, PackResult, TaskState};
+use crate::limits::readable;
 
 /// Route batch events and finish the tasks that the child left open.
 ///
@@ -39,7 +40,7 @@ pub(super) fn poll_export_batch(
             }
             JobEvent::Error { message, index } => {
                 if let Some(index) = index {
-                    fail_task(tasks, index, &message);
+                    fail_task(tasks, index, page_text(&message));
                     push_task_log(tasks, index, &message, logs);
                 } else {
                     batch.last_error = Some(message.clone());
@@ -57,6 +58,9 @@ pub(super) fn poll_export_batch(
                         task.ended = Some(Instant::now());
                     }
                     logs.push((task.name.clone(), line));
+                    if let Some(result) = task.result_text() {
+                        logs.push((task.name.clone(), result));
+                    }
                     continue;
                 }
                 push_active_logs(tasks, &line, logs);
@@ -166,11 +170,11 @@ fn set_fraction(tasks: &mut [DemoTask], index: usize, fraction: f64) {
 }
 
 /// Fail one running task.
-fn fail_task(tasks: &mut [DemoTask], index: usize, message: &str) {
+fn fail_task(tasks: &mut [DemoTask], index: usize, message: String) {
     if let Some(task) = tasks.get_mut(index)
         && matches!(task.state, TaskState::Running)
     {
-        task.state = TaskState::Failed(message.to_owned());
+        task.state = TaskState::Failed(message);
         task.ended = Some(Instant::now());
     }
 }
@@ -215,15 +219,31 @@ fn pack_result(line: &str) -> Option<PackResult> {
         pack_bytes: value.get("outputBytes")?.as_u64()?,
         skipped: value.get("skipped")?.as_bool()?,
         no_replay: value.get("noReplay")?.as_str().map(str::to_owned),
+        duration_ms: value.get("durationMs").and_then(Value::as_u64),
+        events: value.get("eventCount").and_then(Value::as_u64),
     })
 }
 
+/// Shown when the output folder holds another file with the name of the result.
+const NAME_TAKEN: &str = "Another file with this name is in the output folder. Rename or move it, \
+     then convert again.";
+
 /// First non-empty message, or the exit code text.
 fn failure_message(error: Option<&str>, text: Option<&str>, code: Option<i32>) -> String {
-    error
+    let message = error
         .filter(|message| !message.is_empty())
-        .or_else(|| text.filter(|message| !message.is_empty()))
-        .map_or_else(|| exit_fallback(code), str::to_owned)
+        .or_else(|| text.filter(|message| !message.is_empty()));
+    message.map_or_else(|| exit_fallback(code), page_text)
+}
+
+/// Message of the command line tool in the words of the page. The log keeps the
+/// original.
+fn page_text(message: &str) -> String {
+    // The page has no such option.
+    if message.contains("use --overwrite") {
+        return NAME_TAKEN.to_owned();
+    }
+    readable(message)
 }
 
 /// Failure text used when a child printed no earlier message.
@@ -239,6 +259,16 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn a_name_conflict_names_no_option_of_the_command_line() {
+        let cli =
+            "a different file with this name already exists; use --overwrite to replace it: a";
+        assert_eq!(failure_message(Some(cli), None, Some(1)), NAME_TAKEN);
+        assert_eq!(failure_message(None, Some("broken"), Some(1)), "broken");
+        assert_eq!(failure_message(None, None, Some(1)), "exit code 1");
+    }
+
     use crate::jobs::{JobHandle, TaskKind};
     use crate::wire::ExtractKind;
 
@@ -432,6 +462,19 @@ mod tests {
             poll_export_batch(&mut tasks, &mut batch, &mut Vec::new());
             assert_eq!(tasks[0].status_text(), text);
         }
+    }
+
+    #[test]
+    fn the_log_ends_with_a_result_that_people_can_read() {
+        let mut task = task("a.dem");
+        assert_eq!(task.result_text(), None);
+        task.pack = pack_result(
+            r#"{"inputBytes":87412478,"outputBytes":37084130,"skipped":false,"noReplay":null,"durationMs":1186558,"eventCount":742055}"#,
+        );
+        assert_eq!(
+            task.result_text().as_deref(),
+            Some("Result: 19:46 long, 742,055 events, 83 MB → 35 MB")
+        );
     }
 
     #[test]

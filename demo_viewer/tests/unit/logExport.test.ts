@@ -78,7 +78,7 @@ test('chat and activity exports download JSONL with sanitized names', async () =
   const chat = env.workers[0];
   assert.equal(chat.messages[0].type, 'chat-log');
   assert.equal(env.view.activityBusy.at(-1), false);
-  assert.equal(env.view.logStatuses.at(-1), 'Exporting full chat log…');
+  assert.equal(env.view.logStatuses.at(-1), 'Exporting the chat…');
   const chatGeneration = chat.generation();
   chat.emit({ type: 'chat-log', generation: chatGeneration, text: '{}\n'.repeat(2) });
   chat.emit({ type: 'chat-log', generation: chatGeneration, text: '{"c":3}\n' });
@@ -86,7 +86,7 @@ test('chat and activity exports download JSONL with sanitized names', async () =
   assert.equal(env.download.downloads.length, 1);
   assert.equal(env.download.downloads[0].name, 'a-chat.jsonl');
   assert.equal(await env.download.downloads[0].data.text(), '{}\n{}\n{"c":3}\n');
-  assert.equal(env.view.logStatuses.at(-1), 'Exported 3 chat records.');
+  assert.equal(env.view.logStatuses.at(-1), 'Exported 3 chat lines.');
   assert.equal(chat.terminated, true);
 
   env.file.value = new File(['x'], 'My Activity File.rustreplay');
@@ -101,7 +101,7 @@ test('chat and activity exports download JSONL with sanitized names', async () =
   assert.equal(env.download.downloads[1].name, 'My_Activity_File-activity.jsonl');
   assert.equal(await env.download.downloads[1].data.text(), '{"x":1}\n');
   assert.equal(env.view.activityBusy.at(-1), false);
-  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 activity records.');
+  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 event.');
 });
 
 test('a stale worker error cannot change a newer export', () => {
@@ -116,7 +116,7 @@ test('a stale worker error cannot change a newer export', () => {
   assert.equal(env.view.activityBusy.at(-1), true);
   firstActivity.fail('old worker boom');
   assert.equal(env.view.activityBusy.at(-1), true, 'stale worker error must not clear busy');
-  assert.equal(env.view.logStatuses.at(-1), 'Exporting full activity log…', 'stale worker error must not overwrite status');
+  assert.equal(env.view.logStatuses.at(-1), 'Exporting the events…', 'stale worker error must not overwrite status');
   const activityGeneration = secondActivity.generation();
   secondActivity.emit({ type: 'activity-log-end', generation: activityGeneration });
   assert.equal(env.view.activityBusy.at(-1), false);
@@ -128,7 +128,7 @@ test('a stale worker error cannot change a newer export', () => {
   const secondChat = env.workers[3];
   const downloadsBefore = env.download.downloads.length;
   firstChat.fail('late crash');
-  assert.equal(env.view.logStatuses.at(-1), 'Exporting full chat log…');
+  assert.equal(env.view.logStatuses.at(-1), 'Exporting the chat…');
   assert.equal(env.download.downloads.length, downloadsBefore);
   const chatGeneration = secondChat.generation();
   secondChat.emit({ type: 'chat-log', generation: chatGeneration, text: '{}' });
@@ -144,7 +144,7 @@ test('replies from a superseded session are dropped', () => {
   const generation = worker.generation();
   env.session.value = 2;
   worker.emit({ type: 'error', generation, message: 'late failure' });
-  assert.equal(env.view.logStatuses.at(-1), 'Exporting full chat log…');
+  assert.equal(env.view.logStatuses.at(-1), 'Exporting the chat…');
   worker.emit({ type: 'chat-log', generation, text: '{"late":1}\n' });
   worker.emit({ type: 'chat-log-end', generation });
   assert.equal(env.download.downloads.length, 0);
@@ -180,7 +180,7 @@ test('repeated late end replies do not duplicate or clear state', () => {
   assert.equal(env.download.downloads.length, 1);
   chat.emit({ type: 'chat-log-end', generation: chatGeneration });
   assert.equal(env.download.downloads.length, 1, 'a completed worker must not download twice');
-  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 chat records.');
+  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 chat line.');
 
   env.log.exportActivity();
   const firstActivity = env.workers[1];
@@ -208,7 +208,7 @@ test('export errors surface and the next export recovers', () => {
   const first = env.workers[0];
   const generation = first.generation();
   first.emit({ type: 'error', generation, message: 'disk full' });
-  assert.equal(env.view.logStatuses.at(-1), 'Activity export failed: disk full');
+  assert.equal(env.view.logStatuses.at(-1), 'The export failed: disk full');
   assert.equal(env.view.activityBusy.at(-1), false);
   assert.equal(first.terminated, true);
   assert.equal(env.download.downloads.length, 0);
@@ -219,12 +219,12 @@ test('export errors surface and the next export recovers', () => {
   second.emit({ type: 'activity-log', generation: second.generation(), text: '{"r":1}\n' });
   second.emit({ type: 'activity-log-end', generation: second.generation() });
   assert.equal(env.download.downloads.length, 1);
-  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 activity records.');
+  assert.equal(env.view.logStatuses.at(-1), 'Exported 1 event.');
 
   env.log.exportChat();
   const chat = env.workers[2];
   chat.fail('Worker terminated');
-  assert.equal(env.view.logStatuses.at(-1), 'Chat export failed: Worker terminated');
+  assert.equal(env.view.logStatuses.at(-1), 'The export failed: Worker terminated');
   assert.equal(chat.terminated, true);
 });
 
@@ -239,7 +239,7 @@ test('an export without an open replay reports it and starts no worker', () => {
   const env = makeEnv();
   env.log.exportChat();
   assert.equal(env.workers.length, 0);
-  assert.equal(env.view.logStatuses.at(-1), 'No replay is open to export.');
+  assert.equal(env.view.logStatuses.at(-1), 'No demo is open.');
 });
 
 test('a worker factory failure clears the activity spinner and reports the error', () => {
@@ -255,6 +255,6 @@ test('a worker factory failure clears the activity spinner and reports the error
   });
   log.exportActivity();
   assert.equal(env.view.activityBusy.at(-1), false);
-  assert.equal(env.view.logStatuses.at(-1), 'Activity export failed: worker blocked');
+  assert.equal(env.view.logStatuses.at(-1), 'The export failed: worker blocked');
   assert.equal(env.download.downloads.length, 0);
 });

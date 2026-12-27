@@ -1,58 +1,120 @@
-// React view adapter for the app layer. It holds element references that the
-// React tree attaches after mount and writes UI state through the store; it
-// creates no DOM and renders no JSX itself.
+// React view adapter for the app layer. It writes UI state through the store and
+// carries the callbacks of the page to the app; it creates no DOM.
 
-import type { Manifest, PlayerCatalog, Snapshot, Vec3 } from '../replay/types.ts';
-import { DISTANCE_DEFAULTS, ROSTER_FOCUS_NONE, formatVec3, realClanId, setCameraReadoutText } from '../utils.ts';
-import { summarizeEntities, identityKind, rosterRows, selectedRoster, type RosterKind } from './players.ts';
-import { clanGroup, getSnapshot, initialUiState, update } from './store.ts';
-import type { PlayerLabelToggles, SceneVisual, ViewToggles } from '../viewTypes.ts';
+import type { ActivityEvent, Manifest, PlayerCatalog, Snapshot, Vec3 } from '../replay/types.ts';
+import { activePlayers, identityKind, nameAt, observationsOf, type RosterKind } from './players.ts';
+import { getSnapshot, initialUiState, update, type CameraMode, type OpenMenu, type UiState } from './store.ts';
+import { say, type MessageKind } from './slot.ts';
+import { resetPanels } from './panels.ts';
+import type { HandInput } from './hand.ts';
+import type { CameraPose, JumpTarget } from './jump.ts';
+import type { DemoOverview } from './overview.ts';
+import type { TimeControls } from './timeControls.ts';
 import { exportUnavailable, phaseMessage } from './status.ts';
-import { DEFAULT_SPEED, type Phase } from './playback.ts';
+import type { Phase } from './playback.ts';
+import { defaultSettings, type ViewerSettings } from './settings.ts';
+import { loadSettings, saveSettings } from './settingsStorage.ts';
+import { settingRow, type RowValue, type SettingRow } from './settingsCatalog/index.ts';
+import { fitValue, nextLevel, resetRow, valueText } from './settingsCatalog/rows.ts';
+import { addStep, takeBack, undo } from './settingsCatalog/undo.ts';
+import type { CameraDirector } from './cameraDirector.ts';
+import { setClanRecorder } from '../clanColors.ts';
+import { realClanId, sameValue } from '../utils.ts';
+import { firstMembers, loadClanNames } from './clanNames.ts';
+import { openMarks, recordingOf } from './marks.ts';
+
+const NO_CALL = (): void => undefined;
+
+/** Part of the recording in which nobody may be there yet. */
+const START_MS = 10_000;
+/** The loading card waits at most this long for the recorder (ms). */
+const WAIT_MS = 2000;
+
+/** Values that change with every picture. */
+export interface LiveValues {
+  /** Drawn pictures per second, and those on the screen with the made ones between them. */
+  fps: number;
+  shownFps: number;
+  /** Camera, in the space of the renderer. */
+  position: Vec3;
+  /** Direction of the camera, a unit vector in the space of the renderer. */
+  direction: Vec3;
+  /** Rows of the present moment. */
+  players: number;
+  entities: number;
+  /** Time of day in the game (ms since midnight), or null when the demo does not have it. */
+  dayMs: number | null;
+  /** Size of the 3D picture in pixels, after the resolution of the settings. */
+  picture: { width: number; height: number };
+}
+
+const NO_TIME: TimeControls = {
+  togglePlay: NO_CALL, skip: NO_CALL, step: NO_CALL, toStart: NO_CALL, toEnd: NO_CALL,
+  faster: NO_CALL, slower: NO_CALL, setSpeed: NO_CALL, replaySlowly: NO_CALL, endSlowReplay: NO_CALL, slowReplay: false,
+};
+
+/** Name of a player at the current time. */
+export function playerName(s: UiState, steamId: string): string {
+  const live = s.active.get(steamId)?.components.player?.name;
+  if (live) return live;
+  return nameAt(observationsOf(s.players, steamId), s.currentMs);
+}
 
 export class ReplayUI {
   // Elements attached by the React tree via refs after mount.
-  // Playback controls.
   canvas!: HTMLCanvasElement;
   file!: HTMLInputElement;
-  play!: HTMLButtonElement;
-  speed!: HTMLSelectElement;
-  // Camera controls.
-  cameraSpeed!: HTMLInputElement;
-  cameraSpeedValue!: HTMLInputElement;
-  cameraFov!: HTMLInputElement;
-  cameraFovValue!: HTMLInputElement;
-  // Label distances.
-  fullLabelDistance!: HTMLInputElement;
-  labelDistance!: HTMLInputElement;
-  decorDistance!: HTMLInputElement;
-  decorDistanceValue!: HTMLInputElement;
-  fullLabelDistanceValue!: HTMLInputElement;
-  labelDistanceValue!: HTMLInputElement;
+  /** Camera choices of the page; set by the app before the first input. */
+  camera!: CameraDirector;
 
-  // Camera readout/editor elements, updated imperatively at frame rate.
-  camPanelEl: HTMLDetailsElement | null = null;
-  camReadoutEl: HTMLElement | null = null;
-  camPos: Vec3 | null = null;
-  // Last feed seq published; feeds re-publish only when this changes.
+  // Last chat seq published; the chat re-publishes only when this changes.
   private lastChatSeq = -1;
-  private lastActivitySeq = -1;
+  /** Ends the wait of the loading card for the recorder. */
+  private waiting: ReturnType<typeof setTimeout> | undefined;
 
   // Callbacks wired by the app layer after construction.
-  onOpenFile?: (file: File) => void;
-  onSeekTo?: (tMs: number) => void;
-  onCameraPosition?: (position: [number, number, number]) => void;
-  onFollowToggle?: (enabled: boolean) => void;
-  onSelect?: (entity: string | null) => void;
-  onExport?: () => void;
-  onActivityExport?: () => void;
-  onViewChange?: (view: ViewToggles, playerLabels: PlayerLabelToggles) => void;
+  onOpenFile: (file: File) => void = NO_CALL;
+  onSelect: (entity: string | null) => void = NO_CALL;
+  onExport: () => void = NO_CALL;
+  onActivityExport: () => void = NO_CALL;
+  /** Save the present picture of the scene as a file. */
+  savePicture: () => void = NO_CALL;
+  /** Tell the hand what a key, a button, or a menu wants. It decides about the mouse. */
+  hand: (input: HandInput) => void = NO_CALL;
+  /** Everything about the time of the demo. */
+  time: TimeControls = NO_TIME;
+  /** Go to a time, a player, or a place. `back` returns to the place before. */
+  jump: (target: JumpTarget) => void = NO_CALL;
+  back: () => void = NO_CALL;
+  /** The user flies off by himself. A jump that still waits for its picture then leaves
+   * the camera alone. */
+  keepCamera: () => void = NO_CALL;
+  /** `whole`: the scene is back at its defaults, so every value counts as changed. */
+  onSettings: (settings: ViewerSettings, whole?: boolean) => void = NO_CALL;
+  /** Put the free camera at a position. */
+  onCameraPosition: (position: Vec3) => void = NO_CALL;
+  /** Middle of the most explosions of the last seconds, in the space of the renderer, or null. */
+  explosions: () => Vec3 | null = () => null;
+  /** An open place of the free camera from where one sees a point. */
+  overlook: (point: Vec3) => CameraPose = position => ({ position, direction: [0, 0, -1] });
+  /** Show the buttons at the top for a moment, also without a movement of the mouse. */
+  showButtons: () => void = NO_CALL;
+  /** The ground of the demo is on its way, so the picture still stands in the air. */
+  awaitsGround: () => boolean = () => false;
+  /** Values that change with every picture; components read them when they need them. */
+  live: () => LiveValues = () => ({ fps: 0, shownFps: 0, position: [0, 0, 0], direction: [0, 0, -1], players: 0, entities: 0, dayMs: null, picture: { width: 0, height: 0 } });
+  /** The first picture of a demo is there. */
+  onStart: (recorderId: string | null) => void = NO_CALL;
 
+  /** Settings before the slider moved that is on its way now. */
+  private slideFrom: ViewerSettings | null = null;
+  /** The page shows settings that are not stored yet. */
+  private unsaved = false;
   private onDispose?: () => void;
   private disposed = false;
 
   constructor(onDispose?: () => void) {
-    update(state => { Object.assign(state, initialUiState()); });
+    update(state => { Object.assign(state, initialUiState(), { settings: loadSettings(), clanNames: loadClanNames() }); });
     this.onDispose = onDispose;
   }
 
@@ -60,18 +122,15 @@ export class ReplayUI {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    // The window can close during a drag.
+    this.saveSettings();
+    clearTimeout(this.waiting);
     this.onDispose?.();
     update(state => { Object.assign(state, initialUiState()); });
   }
 
-  // ---------------------- wiring ----------------------
-
   setPrefabName(resolver: (prefabId: number) => string | null): void {
     update(s => { s.prefabName = resolver; });
-  }
-
-  setSceneVisuals(getter: () => readonly SceneVisual[] | undefined): void {
-    update(s => { s.visuals = getter; });
   }
 
   // ---------------------- demo info ----------------------
@@ -79,6 +138,8 @@ export class ReplayUI {
   setManifest(manifest: Manifest, fileName?: string): void {
     let file = fileName || 'unnamed';
     if (!/\.(rustreplay|rustpack|dem)$/i.test(file)) file += '.rustreplay';
+    setClanRecorder(manifest.demo.recorderId);
+    openMarks(recordingOf(manifest, file));
     update(s => {
       s.manifest = manifest;
       s.recorderId = manifest.demo.recorderId;
@@ -99,24 +160,36 @@ export class ReplayUI {
     });
   }
 
-  // ---------------------- status lines ----------------------
+  addActivity(rows: readonly ActivityEvent[], complete: boolean): void {
+    update(s => {
+      if (rows.length > 0) s.activity = [...s.activity, ...rows];
+      s.reading = !complete;
+    });
+  }
+
+  setOverview(overview: DemoOverview): void { update(s => { s.overview = overview; }); }
+
+  // ---------------------- status ----------------------
 
   setPhase(phase: Phase, reason = ''): void {
-    const message = reason || phaseMessage(phase);
     update(s => {
       s.phase = phase;
-      s.statusMessage = message;
-      s.statusPhase = phase;
+      s.statusMessage = reason || phaseMessage(phase);
       s.exportActivityUnavailable = exportUnavailable(phase) || !s.manifest;
     });
   }
 
-  setLogStatus(message: string): void {
-    update(s => {
-      s.statusMessage = message;
-      s.statusPhase = null;
-    });
+  /** Show a short message above the play bar. */
+  say(text: string, kind: MessageKind = 'answer'): void {
+    if (kind === 'error' || !getSnapshot().uiHidden) say(text, kind);
   }
+
+  /** Copy a value. When the clipboard is blocked, the message shows the value. */
+  copy(what: string, value: string): void {
+    void navigator.clipboard.writeText(value).then(() => this.say(`${what} copied.`), () => this.say(`${what}: ${value}`));
+  }
+
+  setLogStatus(message: string): void { this.say(message); }
 
   setActivityExportBusy(busy: boolean): void {
     update(s => { s.exportActivityBusy = busy; });
@@ -130,212 +203,218 @@ export class ReplayUI {
 
   // ---------------------- playback ----------------------
 
+  setPlaying(playing: boolean): void { update(s => { s.playing = playing; }); }
+
+  setSpeed(speed: number, slowReplay = false): void { update(s => { s.speed = speed; s.slowReplay = slowReplay; }); }
+
+  /** The demo jumps to this time. The timeline and the clock show it at once. */
+  setTarget(tMs: number): void { update(s => { s.targetMs = tMs; }); }
+
   show(snapshot: Snapshot, duration: number): void {
-    const { active, buildingCount } = summarizeEntities(snapshot);
-    // Publish feeds only when their content seq changes.
+    const active = activePlayers(snapshot);
     const chatSeq = snapshot.chat.at(-1)?.seq ?? -1;
-    const activitySeq = snapshot.activity.at(-1)?.seq ?? -1;
     update(s => {
       s.snapshot = snapshot;
       s.active = active;
       s.currentMs = snapshot.tMs;
       s.durationMs = duration;
-      s.paintMs = null;
-      s.entityCount = snapshot.entities.length;
-      s.buildingCount = buildingCount;
-      s.playerCount = active.size;
+      if (s.phase !== 'seeking') s.targetMs = null;
       if (chatSeq !== this.lastChatSeq) { s.chat = snapshot.chat; this.lastChatSeq = chatSeq; }
-      if (activitySeq !== this.lastActivitySeq) { s.activity = snapshot.activity; this.lastActivitySeq = activitySeq; }
-      s.activityTouched = true;
-      // Follow mode keeps the chip name current; the state waits while the
-      // followed player has no live entity (a despawn or pending respawn).
-      if (s.following) {
-        const row = selectedRoster(rosterRows(s.players, s.kinds, snapshot, active), s.selectedSteamId);
-        if (row) s.followName = row.name;
-        s.followWaiting = !row || row.absent;
-      } else s.followWaiting = false;
+      const recorder = s.recorderId === null ? undefined : active.get(s.recorderId);
+      s.recorderClan = realClanId(recorder?.components.affiliation?.clanId) ?? s.recorderClan;
+      s.clanFirst = firstMembers(s.clanFirst, s);
+      if (active.size > 0 || snapshot.tMs >= START_MS) s.starting = false;
+      if ((s.recorderId === null || recorder) && !this.awaitsGround()) s.pictured = true;
     });
-    const current = getSnapshot();
-    // Recorder defaults, once per loaded demo.
-    if (current.manifest && current.players && current.snapshot && current.rosterFocusFile !== current.fileName) {
-      if (current.recorderId) {
-        const rows = rosterRows(current.players, current.kinds, current.snapshot, current.active);
-        const rec = rows.find(candidate => candidate.steamId === current.recorderId);
-        const key = realClanId(rec?.clanId);
-        const focus = key ?? ROSTER_FOCUS_NONE;
-        const file = current.fileName;
-        const entity = rec && !rec.absent ? rec.entity : null;
-        update(s => {
-          s.rosterFocusClan = focus;
-          s.rosterFocusFile = file;
-        });
-        if (rec && !rec.absent) {
-          this.applySelection(current.recorderId, true);
-          this.onSelect?.(entity);
-        }
-      } else {
-        const file = current.fileName;
-        update(s => { s.rosterFocusFile = file; });
-      }
+    if (!getSnapshot().pictured) this.waiting ??= setTimeout(() => { update(s => { s.pictured = true; }); }, WAIT_MS);
+    const { manifest, startedFile, fileName, recorderId } = getSnapshot();
+    if (manifest && startedFile !== fileName) {
+      update(s => { s.startedFile = fileName; });
+      this.onStart(recorderId);
+      update(s => { s.starting = active.size === 0 && snapshot.tMs < START_MS; });
     }
   }
+
+  // ---------------------- players ----------------------
 
   selectedEntity(): string | null {
     const s = getSnapshot();
-    if (!s.snapshot || !s.selectedSteamId) return null;
-    return s.active.get(s.selectedSteamId)?.entity ?? null;
+    return s.selectedSteamId ? s.active.get(s.selectedSteamId)?.entity ?? null : null;
   }
 
-  /** Select the player whose live entity owns `entity`. */
-  selectEntity(entity: string): void {
-    const s = getSnapshot();
-    const row = rosterRows(s.players, s.kinds, s.snapshot, s.active).find(candidate => candidate.entity === entity);
-    if (!row || row.absent) return;
-    this.applySelection(row.steamId, false);
-    if (row.kind === 'npc') {
-      update(u => { u.openGroup = 'npcs'; u.openGroupTick++; });
-    } else if (row.kind === 'other') {
-      update(u => { u.openGroup = 'others'; u.openGroupTick++; });
-    } else {
-      const clan = realClanId(row.clanId);
-      if (clan) update(u => { u.openGroup = clanGroup(clan); u.openGroupTick++; });
-    }
-    this.onSelect?.(entity);
+  /** Steam ID of the player who owns a live entity. */
+  steamIdOf(entity: string | null): string | null {
+    if (entity === null) return null;
+    for (const [steamId, row] of getSnapshot().active) if (row.entity === entity) return steamId;
+    return null;
   }
 
-  /** Select a roster row by steam id. */
-  selectPlayerBySteamId(steamId: string): void {
-    if (!steamId) return;
-    const s = getSnapshot();
-    const row = rosterRows(s.players, s.kinds, s.snapshot, s.active).find(candidate => candidate.steamId === steamId);
-    if (!row || row.absent) return;
-    this.applySelection(row.steamId, true);
-    this.onSelect?.(row.entity);
-  }
-
-  private applySelection(steamId: string, scroll: boolean): void {
+  /** Open the card of a player, or close it with null. The camera stays. */
+  select(steamId: string | null): void {
     update(s => {
-      const changed = s.inspectorSteamId !== steamId;
       s.selectedSteamId = steamId;
-      if (changed) {
-        s.inspectorSteamId = steamId;
-        s.inspectorMainOpen = steamId === s.recorderId;
-      }
-      if (scroll) s.selectionTick++;
+      if (steamId === null) s.tip = null;
     });
+    this.onSelect(this.selectedEntity());
   }
 
-  showFps(fps: number): void {
+  openMenu(menu: OpenMenu): void {
+    update(s => { s.menu = menu; s.tip = null; });
+    this.hand({ type: 'menuOpened' });
+  }
+
+  /** `keepCursor`: the chosen entry opened something that needs the arrow. */
+  closeMenu(keepCursor = false): void {
+    if (!getSnapshot().menu) return;
+    update(s => { s.menu = null; });
+    this.hand({ type: 'menuClosed', keepCursor });
+  }
+
+  // ---------------------- camera state ----------------------
+
+  setCameraMode(mode: CameraMode, targetSteamId: string | null): void {
     update(s => {
-      s.fps = Math.round(fps);
-      s.frameMs = `(${(1000 / fps).toFixed(1)}ms)`;
+      const watched = s.mode === 'free' ? null : s.targetSteamId;
+      s.mode = mode;
+      s.targetSteamId = targetSteamId ?? s.targetSteamId;
+      // The card of the watched player goes along with the camera.
+      if (watched !== null && s.selectedSteamId === watched) s.selectedSteamId = s.targetSteamId;
+      s.targetWaiting = false;
+      s.starting = false;
     });
   }
 
-  showCamera(position: Vec3): void {
-    const panel = this.camPanelEl;
-    const readout = this.camReadoutEl;
-    if (!panel || !readout || !panel.open) return;
-    this.camPos = position;
-    setCameraReadoutText(readout, formatVec3(position));
+  setTargetWaiting(waiting: boolean): void {
+    if (getSnapshot().targetWaiting !== waiting) update(s => { s.targetWaiting = waiting; });
   }
 
-  // ---------------------- follow ----------------------
-
-  setFollowing(next: boolean, name?: string): void {
-    update(s => {
-      s.following = next;
-      s.followWaiting = false;
-      if (next) {
-        if (name !== undefined) s.followName = name;
-      } else {
-        s.followName = '';
-      }
-    });
-    this.onFollowToggle?.(next);
+  /** Go to a place, counted as the game does. The renderer turns X around. */
+  goToPlace([x, y, z]: Vec3): void {
+    this.jump({ pose: { position: [-x, y, z], direction: this.live().direction } });
   }
 
-  setViewKey(key: keyof ViewToggles, checked: boolean): void {
-    update(s => { s.view = { ...s.view, [key]: checked }; });
-    const s = getSnapshot();
-    this.onViewChange?.(s.view, s.playerLabels);
+  // ---------------------- settings ----------------------
+
+  private applySettings(settings: ViewerSettings, save = true): void {
+    if (settings === getSnapshot().settings) return;
+    update(s => { s.settings = settings; });
+    this.onSettings(settings);
+    this.unsaved = true;
+    if (save) this.saveSettings();
   }
 
-  setPlayerLabelKey(key: keyof PlayerLabelToggles, checked: boolean): void {
-    update(s => { s.playerLabels = { ...s.playerLabels, [key]: checked }; });
-    const s = getSnapshot();
-    this.onViewChange?.(s.view, s.playerLabels);
+  private saveSettings(): void {
+    if (!this.unsaved) return;
+    this.unsaved = false;
+    saveSettings(getSnapshot().settings);
   }
 
-  resetViewSettings(): void {
-    const base = initialUiState();
-    update(s => {
-      s.view = base.view;
-      s.playerLabels = base.playerLabels;
-    });
-    const s = getSnapshot();
-    this.onViewChange?.(s.view, s.playerLabels);
-    this.setDistanceInputs();
-    this.fullLabelDistance.dispatchEvent(new Event('input', { bubbles: true }));
-    this.decorDistance.dispatchEvent(new Event('input', { bubbles: true }));
+  /** Change the settings in one step that Undo takes back. `what` names it. */
+  changeSettings(settings: ViewerSettings, what: string): void {
+    const before = getSnapshot().settings;
+    if (sameValue(before, settings)) return;
+    this.applySettings(settings);
+    undo.set({ steps: addStep(undo.get().steps, { what, before, after: settings }) });
   }
+
+  /** Give a row a value. A value that does not fit is ignored. */
+  setSetting(row: SettingRow, value: RowValue): void {
+    const fit = fitValue(row, value);
+    if (fit !== null) this.changeSettings(row.set(getSnapshot().settings, fit), `${row.label} ${valueText(row, fit)}`);
+  }
+
+  /** A slider is on its way. The picture follows it; `endSlide` stores where it stops. */
+  slideSetting(row: SettingRow, value: number): void {
+    const { settings } = getSnapshot(), fit = fitValue(row, value);
+    if (fit === null || fit === row.get(settings)) return;
+    this.slideFrom ??= settings;
+    this.applySettings(row.set(settings, fit), false);
+  }
+
+  /** `byKey`: the arrow keys moved it, so the next steps belong to this one. */
+  endSlide(row: SettingRow, byKey = false): void {
+    const before = this.slideFrom, { settings } = getSnapshot();
+    if (!before) return;
+    this.slideFrom = null;
+    this.saveSettings();
+    const keyed = byKey ? { id: row.id, atMs: performance.now() } : undefined;
+    undo.set({ steps: addStep(undo.get().steps, { what: `${row.label} ${valueText(row, row.get(settings))}`, before, after: settings, keyed }) });
+  }
+
+  /** Put rows back to their standard. `what` names it for Undo. */
+  resetRows(rows: readonly SettingRow[], what: string): void { this.changeSettings(rows.reduce(resetRow, getSnapshot().settings), what); }
+
+  resetSettings(): void { this.changeSettings(defaultSettings(), 'Reset all'); }
+
+  /** Take back the last change of a row, a preset, or a reset. */
+  undo(): void {
+    const { steps } = undo.get(), last = steps.at(-1);
+    if (!last) return;
+    undo.set({ steps: steps.slice(0, -1) });
+    this.applySettings(takeBack(getSnapshot().settings, last));
+    this.say(`Undone: ${last.what}`);
+  }
+
+  // Keys and buttons outside of the settings. Undo does not count them.
+
+  /** Give the row `id` a value, for example `volume`, `seconds`, or `oneList`. */
+  private setById(id: string, value: RowValue): void {
+    const row = settingRow(id), fit = fitValue(row, value);
+    if (fit !== null) this.applySettings(row.set(getSnapshot().settings, fit));
+  }
+
+  setNumber(key: 'volume' | 'flySpeed', value: number): void { this.setById(key, value); }
+
+  setFlag(key: 'seconds' | 'oneList', on: boolean): void { this.setById(key, on); }
+
+  /** Sound off, or on again. Returns true when there is sound now. `asStep`: the button
+   * stands in the settings, so Undo takes it back. */
+  toggleSound(asStep = false): boolean {
+    const { settings } = getSnapshot(), on = !settings.sound || settings.volume === 0;
+    // At volume 0 the button alone would change nothing that one hears.
+    const next = { ...settings, sound: on, volume: settings.volume || defaultSettings().volume };
+    if (asStep) this.changeSettings(next, on ? 'Sound on' : 'Sound off');
+    else this.applySettings(next);
+    return on;
+  }
+
+  /** Hide all information about players, or show again what was there. Returns true when it shows. */
+  toggleInfo(): boolean {
+    const { settings } = getSnapshot();
+    this.applySettings({ ...settings, infoHidden: !settings.infoHidden });
+    return settings.infoHidden;
+  }
+
+  /** The next level of `Through walls`, and the first after the last. Returns its name. */
+  nextWalls(): string {
+    const row = settingRow('walls'), now = row.get(getSnapshot().settings);
+    this.setById('walls', nextLevel(row, now, 1) ?? 'off');
+    return valueText(row, row.get(getSnapshot().settings));
+  }
+
+  /** Show where players look, or stop that. Returns true when it shows. */
+  toggleLookLines(): boolean {
+    const { settings } = getSnapshot(), lookLines = !settings.view.lookLines;
+    this.applySettings({ ...settings, view: { ...settings.view, lookLines } });
+    return lookLines;
+  }
+
+  /** The files of the installed game are there or not. */
+  setGameFiles(there: boolean): void { update(s => { s.gameFiles = there; }); }
 
   // ---------------------- reset ----------------------
 
+  /** Forget the replay. Settings and the layout of the page stay. */
   reset(): void {
-    // Per-file data resets; the per-shell flags and the user's preferences
-    // (time mode, view toggles, label toggles, search) survive.
-    const { phase, prefabName, visuals, infoCollapsed, helpVisible, uiHidden, timeMode, view, playerLabels, playerSearch } = getSnapshot();
-    const base = initialUiState();
-    update(s => {
-      Object.assign(s, base);
-      s.phase = phase;
-      s.prefabName = prefabName;
-      s.visuals = visuals;
-      s.infoCollapsed = infoCollapsed;
-      s.helpVisible = helpVisible;
-      s.uiHidden = uiHidden;
-      s.timeMode = timeMode;
-      s.view = view;
-      s.playerLabels = playerLabels;
-      s.playerSearch = playerSearch;
-      s.fps = '—';
-      s.frameMs = '(—)';
-      // Reset immediately renders the empty/muted activity feed.
-      s.activityTouched = true;
-    });
-    const after = getSnapshot();
-    this.onViewChange?.(after.view, after.playerLabels);
-    // Uncontrolled elements return to defaults (mount invariant: refs set).
-    this.speed.value = String(DEFAULT_SPEED);
-    this.setDistanceInputs();
-    this.camPos = null;
+    this.hand({ type: 'demo' });
+    const { phase, prefabName, settings, clanNames, gameFiles } = getSnapshot();
+    update(s => { Object.assign(s, initialUiState(), { phase, prefabName, settings, clanNames, gameFiles }); });
+    clearTimeout(this.waiting);
+    this.waiting = undefined;
     this.lastChatSeq = -1;
-    this.lastActivitySeq = -1;
-    // Reset the text inside the React span: replacing the readout's children
-    // would delete the span that showCamera writes to.
-    setCameraReadoutText(this.camReadoutEl, 'x — · y — · z —');
-  }
-
-  // ---------------------- label distance readouts ----------------------
-
-  /** Restore the uncontrolled distance inputs to their defaults. */
-  private setDistanceInputs(): void {
-    const { full, label, decor } = DISTANCE_DEFAULTS;
-    this.fullLabelDistance.value = String(full);
-    this.fullLabelDistanceValue.value = String(full);
-    this.labelDistance.value = String(label);
-    this.labelDistanceValue.value = String(label);
-    this.decorDistance.value = String(decor);
-    this.decorDistanceValue.value = String(decor);
-  }
-
-  refreshLabelDistances(): void {
-    this.fullLabelDistanceValue.value = this.fullLabelDistance.value;
-    this.labelDistanceValue.value = this.labelDistance.value;
-  }
-
-  refreshDecorDistance(): void {
-    this.decorDistanceValue.value = this.decorDistance.value;
+    resetPanels();
+    openMarks(null);
+    // The scene starts every replay with its defaults.
+    this.onSettings(settings, true);
   }
 }

@@ -40,8 +40,8 @@ const manifestStub: Manifest = {
   coverage: { packets: [], unknownPrefabIds: [], unsupportedFields: [], gaps: [], warnings: [] },
 };
 const playerStub: PlayerCatalog = { players: [] };
-const snapshotStub: Snapshot = { tMs: 0, afterSeq: 0, entities: [], chat: [], endpoints: [], activity: [] };
-const seekReply = (tMs: number, changed: EntityState[] = [], removed: string[] = []): AdvanceDelta => ({ tMs, afterSeq: 0, changed, removed, chat: [], endpoints: [], activity: [] });
+const snapshotStub: Snapshot = { tMs: 0, afterSeq: 0, entities: [], chat: [], endpoints: [], activity: [], signals: [] };
+const seekReply = (tMs: number, changed: EntityState[] = [], removed: string[] = []): AdvanceDelta => ({ tMs, afterSeq: 0, changed, removed, chat: [], endpoints: [], activity: [], signals: [] });
 const readyReply = (generation: number): WorkerReply => ({ type: 'ready', generation, manifest: manifestStub, terrain: null, snapshot: snapshotStub, players: playerStub });
 
 const ORIGINAL_WORKER = (globalThis as { Worker?: unknown }).Worker;
@@ -202,11 +202,11 @@ test('worker replies map to client events and carry optional timing', t => {
 
   const timing = { engine: { reduceMs: 1, chatMs: 2, endpointsMs: 3, checkpointMs: 4, activityMs: 6 }, archive: { coldDecodes: 1, decodeMs: 5 } };
   a.emit({ type: 'snapshot', generation: open.generation, delta: seekReply(10), timing });
-  a.emit({ type: 'advance', generation: open.generation, delta: { tMs: 20, afterSeq: 4, changed: [], removed: [], chat: [], endpoints: [], activity: [] } });
+  a.emit({ type: 'advance', generation: open.generation, delta: { tMs: 20, afterSeq: 4, changed: [], removed: [], chat: [], endpoints: [], activity: [], signals: [] } });
   a.emit({ type: 'error', generation: open.generation, message: 'bad' });
   assert.deepEqual(events.slice(1), [
     { type: 'snapshot', snapshot: { ...snapshotStub, tMs: 10 }, timing },
-    { type: 'advance', delta: { tMs: 20, afterSeq: 4, changed: [], removed: [], chat: [], endpoints: [], activity: [] } },
+    { type: 'advance', delta: { tMs: 20, afterSeq: 4, changed: [], removed: [], chat: [], endpoints: [], activity: [], signals: [] } },
     { type: 'error', message: 'bad' },
   ]);
 });
@@ -236,23 +236,6 @@ test('timing toggles are control messages and advance carries its cursor', t => 
   const plain = b.posted.at(-1) as { speed?: number; afterSeq: number };
   assert.equal(plain.speed, undefined);
   assert.equal(plain.afterSeq, 42);
-});
-
-test('cancelPending sends a cancel control message and advances the gate', t => {
-  installWorker(t);
-  const client = new ReplayClient();
-  client.open(blob);
-  const a = FakeWorker.instances[0];
-  const open = a.request('open') as { type: 'open'; generation: number };
-
-  client.cancelPending();
-  assert.deepEqual(a.posted.at(-1), { type: 'cancel' });
-  const afterCancel = client.gate.generation;
-  assert.equal(client.gate.accept(open.generation), false, 'the open reply is now stale');
-  a.emit({ type: 'snapshot', generation: open.generation, delta: seekReply(0) });
-
-  client.seek(100);
-  assert.equal(client.gate.generation, afterCancel + 1);
 });
 
 test('unsubscribed listeners stop receiving and a stray close reply is ignored', t => {

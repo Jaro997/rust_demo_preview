@@ -27,7 +27,7 @@ pub(crate) use component::*;
 pub use error::ContractError;
 pub use event::{
     ChatEvent, ConvarEvent, Event, FlagsEvent, FxEvent, GroupEvent, PatchEvent, RemoveEvent,
-    SpawnEvent, StatEvent, SyncEvent, TokenEvent, VoiceEvent,
+    SignalEvent, SpawnEvent, StatEvent, SyncEvent, TokenEvent, VoiceEvent,
 };
 pub(crate) use event::{
     ConvarValue, EventSource, ObservedIdentity, RemoveReason, StatValue, StatValueType, SyncValue,

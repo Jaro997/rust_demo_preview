@@ -388,3 +388,28 @@ test('instances keep their matrices while they change levels', () => {
   }
   batch.dispose();
 });
+
+test('an instance shrinks before it ends by its size or at the reach', () => {
+  const camera = new THREE.PerspectiveCamera(90, 1, 0.1, 10_000);
+  const view = new CullView();
+  view.update(camera, 1000);
+  const batch = new InstanceBatch(new THREE.Group(), root());
+  const radius = Math.sqrt(1 + 4 + 9) / 2;
+  // 500 pixels at one metre: a radius of five pixels ends at 100 radii.
+  const at = { whole: 80, small: 94, gone: 101 };
+  for (const [key, radii] of Object.entries(at)) batch.set(key, matrix(0, 0, -radii * radius), white);
+  batch.setLimits({ pixels: 5, reach: Infinity, deviation: 0 });
+  batch.cull(view);
+  const placed = new THREE.Matrix4();
+  const [whole, small] = [0, 1].map(slot => { batch.meshes[0].getMatrixAt(slot, placed); return placed.clone(); });
+  assert.equal(batch.visibleCount, 2);
+  assert.equal(whole.getMaxScaleOnAxis(), 1);
+  assert.ok(Math.abs(small.getMaxScaleOnAxis() - 0.5) < 1e-3, 'half of the last twelfth is left');
+  assert.ok(Math.abs(small.elements[14] + 94 * radius) < 1e-3, 'it shrinks around its middle');
+  batch.setLimits({ pixels: 0, reach: 85 * radius, deviation: 0 });
+  batch.cull(view);
+  assert.equal(batch.visibleCount, 1);
+  batch.meshes[0].getMatrixAt(0, placed);
+  assert.equal(placed.getMaxScaleOnAxis(), 1);
+  batch.dispose();
+});

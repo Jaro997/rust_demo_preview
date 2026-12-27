@@ -16,12 +16,14 @@ pub(crate) struct TerrainBlobs {
     pub(crate) heights: Vec<u8>,
     /// Encoded `terrain/surface.png` bytes.
     pub(crate) surface: Vec<u8>,
+    /// Raw `terrain/ground.bin` bytes, if the terrain has the part.
+    pub(crate) ground: Option<Vec<u8>>,
     /// Bake warnings copied into manifest coverage.
     pub(crate) warnings: Vec<String>,
 }
 
 impl TerrainBlobs {
-    /// Serialize terrain metadata and copy the height and surface buffers.
+    /// Serialize terrain metadata and copy the other buffers.
     pub(crate) fn from_terrain(terrain: &crate::terrain::Terrain) -> Result<Self, ReplayError> {
         Ok(Self {
             metadata: serde_json::to_vec(&terrain.metadata).map_err(|source| {
@@ -32,6 +34,7 @@ impl TerrainBlobs {
             })?,
             heights: terrain.heights.clone(),
             surface: terrain.surface.clone(),
+            ground: terrain.ground.clone(),
             warnings: terrain.warnings.clone(),
         })
     }
@@ -86,6 +89,8 @@ pub(crate) struct TerrainEntries {
     pub(crate) heights: PreparedEntry,
     /// `terrain/surface.png`, stored because the PNG is already compressed.
     pub(crate) surface: PreparedEntry,
+    /// `terrain/ground.bin`, if the terrain has the part.
+    pub(crate) ground: Option<PreparedEntry>,
 }
 
 /// Compress serialized terrain blobs into archive entries.
@@ -99,8 +104,14 @@ pub(crate) fn terrain_entries(blobs: &TerrainBlobs) -> Result<TerrainEntries, Re
         )
     }
     // The surface PNG is stored, because deflating it again gains nothing.
-    let (metadata, (heights, surface)) = rayon::join(
-        || deflated(paths::TERRAIN_METADATA, &blobs.metadata),
+    let ((metadata, ground), (heights, surface)) = rayon::join(
+        || {
+            let deflate = |bytes: &Vec<u8>| deflated(paths::TERRAIN_GROUND, bytes);
+            (
+                deflated(paths::TERRAIN_METADATA, &blobs.metadata),
+                blobs.ground.as_ref().map(deflate).transpose(),
+            )
+        },
         || {
             rayon::join(
                 || deflated(paths::TERRAIN_HEIGHTS, &blobs.heights),
@@ -119,5 +130,6 @@ pub(crate) fn terrain_entries(blobs: &TerrainBlobs) -> Result<TerrainEntries, Re
         metadata: metadata?,
         heights: heights?,
         surface: surface?,
+        ground: ground?,
     })
 }

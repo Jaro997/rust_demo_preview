@@ -16,6 +16,7 @@ name = "RustDemoPreview"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 demo_parser_assets = { path = "../assets" }
 demo_parser_cli = { path = "../cli" }
 demo_parser_core = { path = "../core" }
@@ -32,6 +33,7 @@ wry = "0.57"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",

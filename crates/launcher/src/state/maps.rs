@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use demo_parser_assets::map::{MapLibrary, MapProof, MapSettings, MapSource, kept_maps, locate};
-use demo_parser_core::demo::read_header;
+use demo_parser_core::demo::{Header, read_header};
+use demo_parser_core::terrain::map_key;
 use serde_json::{Value, json};
+
+use crate::limits::above_limit;
 
 /// Map lookup part of the launcher state.
 pub(super) struct MapPanel {
@@ -79,17 +82,12 @@ impl MapPanel {
     ///
     /// A check that still runs stops at its next demo, because nobody
     /// receives its results any more.
-    pub(super) fn check(&mut self, demo_dir: &Path, demos: &[Value]) {
+    pub(super) fn check(&mut self, paths: Vec<(String, PathBuf)>) {
         self.results = None;
-        let paths: Vec<(String, PathBuf)> = demos
-            .iter()
-            .filter_map(|demo| demo["name"].as_str())
-            .map(|name| (name.to_owned(), demo_dir.join(name)))
-            .collect();
         let Some((_, first)) = paths.first() else {
             return;
         };
-        // All demos share one folder, so one list of map folders fits all.
+        // The demos of the demo folder come first. Its map folders fit all.
         let settings = self.lookup().for_demo(first);
         let (sender, receiver) = mpsc::channel();
         self.results = Some(receiver);
@@ -135,26 +133,60 @@ impl MapPanel {
 }
 
 /// Page status of one demo: state name, short text, and a longer explanation.
+///
+/// `path` is the map file when it is there. The other fields come from the header
+/// of the demo.
 fn demo_status(demo: &Path, settings: &MapSettings, library: &mut MapLibrary) -> Value {
-    let status = |state: &str, text: &str, detail: String| json!({ "state": state, "text": text, "detail": detail });
     let header = match read_header(demo) {
         Ok(header) => header,
-        Err(error) => return status("error", "Unreadable", error.to_string()),
+        Err(error) => {
+            let message = error.to_string();
+            let limit = above_limit(&message);
+            return json!({
+                "state": "error",
+                "text": "Unreadable",
+                "detail": limit.unwrap_or(&message),
+                "limit": limit.is_some(),
+            });
+        }
     };
-    match locate(&header, settings, library) {
+    let mut status = map_status(&header, settings, library);
+    status["duration_ms"] = json!(header.duration_ms);
+    status["level"] = json!(header.level);
+    status["level_size"] = json!(header.level_size);
+    status["level_seed"] = json!(header.level_seed);
+    status["map_file"] = json!(header.level_url.as_deref().and_then(map_file_name));
+    status["recorded_at"] = json!(header.recorded_unix());
+    status["key"] = json!(map_key(&header));
+    status
+}
+
+/// File name in the map address. Servers with an own map often name it after
+/// themselves, and the demo names the server nowhere else.
+fn map_file_name(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next()?;
+    path.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+/// Where the map of a demo is.
+fn map_status(header: &Header, settings: &MapSettings, library: &mut MapLibrary) -> Value {
+    let status = |state: &str, text: &str, detail: String| json!({ "state": state, "text": text, "detail": detail });
+    match locate(header, settings, library) {
         Ok(Some(map)) => {
             let place = match map.source {
-                MapSource::Cache => "Map cache",
-                MapSource::GameInstall => "Rust install",
-                MapSource::DemoFolder => "Next to demos",
-                _ => "Maps folder",
+                MapSource::Cache => "In the map cache",
+                MapSource::GameInstall => "In the Rust folder",
+                MapSource::DemoFolder => "Beside the demos",
+                _ => "In the maps folder",
             };
             let proof = match map.proof {
                 MapProof::Checksum => "The checksum matches the demo.",
                 MapProof::Name => "Matched by file name and world size.",
                 _ => "The checksum could not be confirmed.",
             };
-            status("found", place, format!("{}\n{proof}", map.path.display()))
+            let mut found = status("found", place, format!("{}\n{proof}", map.path.display()));
+            found["path"] = json!(super::path_text(&map.path));
+            found
         }
         Ok(None) => {
             let next = if header
@@ -162,15 +194,15 @@ fn demo_status(demo: &Path, settings: &MapSettings, library: &mut MapLibrary) ->
                 .as_deref()
                 .is_some_and(|url| !url.is_empty())
             {
-                "The export tries to download it. If that fails, it"
+                ". Rust Demo Preview tries to download it. If that fails, it"
             } else {
-                "The demo names no download. The export"
+                ", and the demo names no download. Rust Demo Preview"
             };
             status(
                 "missing",
                 "Not found",
                 format!(
-                    "No local file is the map of this demo. {next} uses approximate terrain rebuilt from the recording."
+                    "The map of this demo is not on this PC{next} rebuilds the ground from the recording."
                 ),
             )
         }
@@ -183,11 +215,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_map_address_ends_with_the_file_name() {
+        let name = map_file_name("https://files.example/a/vital.2x.eu.map?dl=1");
+        assert_eq!(name, Some("vital.2x.eu.map"));
+        assert_eq!(map_file_name(""), None);
+    }
+
+    #[test]
     fn every_demo_gets_a_status() {
         let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(dir.path().join("a.dem"), b"x").expect("demo");
+        let demo = dir.path().join("a.dem");
+        std::fs::write(&demo, b"x").expect("demo");
         let mut panel = MapPanel::new(&dir.path().join("cache"), Vec::new(), true);
-        panel.check(dir.path(), &[json!({ "name": "a.dem" })]);
+        panel.check(vec![("a.dem".to_owned(), demo)]);
         let mut all = BTreeMap::new();
         while panel.is_checking() {
             all.extend(panel.drain());
@@ -195,7 +235,8 @@ mod tests {
         }
         assert_eq!(all["a.dem"]["state"], "error");
         assert_eq!(all["a.dem"]["text"], "Unreadable");
-        panel.check(dir.path(), &[]);
+        assert_eq!(all["a.dem"]["limit"], false);
+        panel.check(Vec::new());
         assert!(!panel.is_checking(), "an empty folder needs no check");
     }
 }

@@ -13,6 +13,7 @@ mod pins;
 mod prefab;
 mod viewer;
 
+pub use demo_parser_gamefiles::Appearance;
 pub use install::{
     ClientAssets, RustFolder, RustFolderError, inspect_rust_folder, installed_clients,
 };

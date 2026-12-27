@@ -14,13 +14,15 @@ const componentChecks: Record<keyof Components, Check> = {
   parent: object({ networkId: nId, entity: nKey, bone: nU32 }),
   flags: object({ entity: nI32, player: nI32 }), skin: object({ id: id() }),
   building: object({ modelId: nId, grade: nI32, beingDemolished: nBool }),
-  player: object({ steamId: nId, name: nText }), affiliation: object({ clanId: nullable(id(true)), teamId: nId }),
+  player: object({ steamId: nId, name: nText, appearance: nullable(object({ packed: id(), extra: u32, cosmetics: list(u32) })) }, ['appearance']), affiliation: object({ clanId: nullable(id(true)), teamId: nId }),
   combat: object({ state: nI32, health: nFloat, maxHealth: nFloat, maxHealthOverride: nFloat }),
   inventory: object({ main: container, belt: container, wear: container }),
   metabolism: object(Object.fromEntries(['health', 'calories', 'hydration', 'heartrate', 'temperature', 'poison', 'radiationLevel', 'wetness', 'dirtyness', 'oxygen', 'bleeding', 'radiationPoisoning', 'comfort', 'pendingHealth'].map(key => [key, nFloat]).concat([['changedMask', nU32]]))),
   modelState: object({ waterLevel: nFloat, lookDir: nVec, flags: nI32, poseType: nI32, velocity: nVec, ladderType: nI32 }),
   heldItem: object({ itemUid: nId }), equipment: object({ mountedId: nId, mountedEntity: nKey, underwear: nU32, respawnId: nText }),
   progression: object({ bagCount: nI32, shelterCount: nI32, bbsCount: nI32 }), misc: object({ mortarCooldown: nFloat }),
+  environment: object({ dayMs: u32 }),
+  emote: object({ id: u32, startMs: safe, rps: object({ tMs: safe, hand: integer(-(2 ** 31), 2 ** 31 - 1), outcome: integer(-(2 ** 31), 2 ** 31 - 1) }) }, ['rps']),
   lock: object({ hasCode: nBool, hasGuestCode: nBool, hasAuth: nBool, hasGuestAuth: nBool }),
   io: object({ inputs: list(ioSlot), outputs: list(ioSlot) }), resource: object({ stage: nI32, health: nFloat }),
   heldEntity: object({ itemUid: nId }),
@@ -197,6 +199,7 @@ const SYNC_VALUE_CHECK: Check = value => {
   else FLOAT_SYNC_VALUE_CHECK(value);
 };
 const SYNC_EVENT_CHECK = object({ tMs: safe, seq: safe, kind: literal('sync.event'), source: SOURCE_CHECK, targetId: id(), syncKind: u32, value: SYNC_VALUE_CHECK, secondaryId: nId }, ['source']);
+const SIGNAL_EVENT_CHECK = object({ tMs: safe, seq: safe, kind: literal('signal.event'), source: SOURCE_CHECK, entity: entityKey, signal: u32, text: nText, player: nKey }, ['source']);
 const GROUP_EVENT_CHECK = object({ tMs: safe, seq: safe, kind: literal('group.event'), source: SOURCE_CHECK, targetId: id(), token: u32 }, ['source']);
 const TOKEN_EVENT_CHECK = object({ tMs: safe, seq: safe, kind: literal('token.event'), source: SOURCE_CHECK, token: u32 }, ['source']);
 const VOICE_EVENT_CHECK = object({ tMs: safe, seq: safe, kind: literal('voice.event'), source: SOURCE_CHECK, speakerId: u32Id, bytes: u32, file: nText, offset: nU32 }, ['source']);
@@ -229,6 +232,8 @@ export function validateEvent(value: unknown, duration: number): asserts value i
       FLAGS_EVENT_CHECK(v); break;
     case 'sync.event':
       SYNC_EVENT_CHECK(v); break;
+    case 'signal.event':
+      SIGNAL_EVENT_CHECK(v); break;
     case 'group.event':
       GROUP_EVENT_CHECK(v); break;
     case 'token.event':

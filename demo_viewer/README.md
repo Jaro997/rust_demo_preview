@@ -57,7 +57,7 @@ Optional parameters:
 | `src\viewTypes.ts` | Shared view-toggle, player-label, render-category, and scene-visual types |
 | `src\components` | Flat React component tree (`App.tsx`, shared primitives in `ui.tsx`, and panel components) |
 | `src\utils.ts` | Shared pure utilities (time, formatting, downloads, clan colors, inventory helpers) |
-| `src\styles.css` | Theme variables and application layout |
+| `src\styles` | Theme variables and layout, one file for each part of the page |
 | `src\main.tsx` | Entry point that mounts `<App />` and wires the scene and controller |
 
 Per-frame camera text stays out of React state.

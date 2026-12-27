@@ -6,6 +6,7 @@ import type { AssetCatalog, ModelAsset } from '../../src/scene/assets.ts';
 import { checkLocalCatalog, mergeCatalogs, type LocalCatalog } from '../../src/scene/localCatalog.ts';
 import { BLOCKS, parseLocalModel, parseLocalTexture, type Look, type LookLayer, type TextureUse } from '../../src/scene/localFiles.ts';
 import { localMaterial } from '../../src/scene/localMaterial.ts';
+import { samePicture } from '../../src/scene/localModels.ts';
 import { LOAD_PRIORITY } from '../../src/scene/loadQueue.ts';
 import { modelParts } from '../../src/scene/modelParts.ts';
 
@@ -88,7 +89,8 @@ test('a texture file gives its mips, and a damaged one is refused', () => {
   const texture = parseLocalTexture(textureFile().buffer);
   assert.equal(texture.srgb, true);
   assert.deepEqual(texture.mips.map(({ width, data }) => [width, data.byteLength]), [[8, 64], [4, 16]]);
-  assert.throws(() => parseLocalTexture(textureFile(3).buffer), /texture header/);
+  assert.equal(texture.layers, 1);
+  assert.throws(() => parseLocalTexture(textureFile(2).buffer), /texture header/);
   assert.throws(() => parseLocalTexture(textureFile().slice(0, 100).buffer));
   assert.throws(() => parseLocalTexture(new ArrayBuffer(4)));
 });
@@ -189,6 +191,66 @@ test('a local model draws with its levels, and models share their textures', () 
   { one: LOCAL_ONLY, two: { ...LOCAL_ONLY, local: 'assets/c' } },
 ));
 
+test('a new texture size reaches a model that already shows', () => serving(
+  { [MODEL_PATH]: modelFile(), [TEXTURE_PATH]: textureFile() },
+  async (library, asked) => {
+    const handle = await library.acquire('one');
+    const { parts: [part] } = modelParts(handle.scene, handle.model.correction);
+    const material = part.material as THREE.MeshStandardMaterial, before = material.map!;
+    await library.setTextureShare(1);
+    assert.equal(material.map, before);
+    // The texture has eight pixels, so the limit of 256 changes nothing.
+    await library.setTextureShare(0.5);
+    assert.notEqual(material.map, before);
+    assert.equal(material.map!.source, before.source, 'both share the memory on the card');
+    await library.setTextureShare(1 / 128);
+    assert.equal(asked.filter(path => path === TEXTURE_PATH).length, 2, 'a smaller one comes from the server, because the pixels have left the memory');
+    assert.notEqual(material.map!.source, before.source);
+    await library.setTextureShare(1);
+    assert.equal(asked.filter(path => path === TEXTURE_PATH).length, 3, 'and so does a larger one');
+    assert.equal((material.map!.image as { width: number }).width, 8);
+    assert.equal(library.game!.usage.textures, 2, 'the old textures are given back');
+    handle.release();
+  },
+  { one: LOCAL_ONLY },
+));
+
+test('a texture size that changes during the first load does not leave a model bare', () => serving(
+  { [MODEL_PATH]: modelFile(), [TEXTURE_PATH]: textureFile() },
+  async (library, asked) => {
+    const load = library.acquire('one');
+    while (!asked.includes(TEXTURE_PATH)) await new Promise(resolve => { setTimeout(resolve, 1); });
+    void library.setTextureShare(2);
+    void library.setTextureShare(4);
+    const handle = await load;
+    const { parts: [part] } = modelParts(handle.scene, handle.model.correction);
+    assert.ok((part.material as THREE.MeshStandardMaterial).map);
+    assert.ok(asked.filter(path => path === TEXTURE_PATH).length <= 3);
+    handle.release();
+  },
+  { one: LOCAL_ONLY },
+));
+
+test('pixels that the graphics card has leave the memory, and come again after it was lost', () => serving(
+  { [MODEL_PATH]: modelFile(), [TEXTURE_PATH]: textureFile() },
+  async (library, asked) => {
+    const held: number[] = [];
+    const size = (texture: THREE.Texture): number => (texture.mipmaps as { data: Uint8Array }[]).reduce((sum, { data }) => sum + data.byteLength, 0);
+    library.onTexture = async texture => { held.push(size(texture)); };
+    const handle = await library.acquire('one');
+    const { parts: [part] } = modelParts(handle.scene, handle.model.correction);
+    const material = part.material as THREE.MeshStandardMaterial, before = material.map!.source;
+    assert.equal(held[0], 80);
+    assert.equal(size(material.map!), 0);
+    assert.equal(material.map!.mipmaps!.length, 2);
+    await library.restore();
+    assert.notEqual(material.map!.source, before);
+    assert.equal(asked.filter(path => path === TEXTURE_PATH).length, 2);
+    handle.release();
+  },
+  { one: LOCAL_ONLY },
+));
+
 test('a local model that loads ahead is ready at its first use', () => serving(
   { [MODEL_PATH]: modelFile(), [TEXTURE_PATH]: textureFile() },
   async (library, asked) => {
@@ -225,3 +287,78 @@ test('a model whose texture is missing counts as failed', () => serving(
   library => assert.rejects(library.acquire('one')),
   { one: LOCAL_ONLY },
 ));
+
+const MATERIAL = 'c'.repeat(32);
+const PAINT: TextureUse = { ...COLOR, id: `k7-${'d'.repeat(32)}s` };
+const PAINT_PATH = `/local/texture/${PAINT.id}`;
+const skinFile = (value: unknown): Uint8Array<ArrayBuffer> => new TextEncoder().encode(JSON.stringify(value));
+const painted = skinFile({ item: 'box', paints: [{ material: MATERIAL, look: { ...LOOK, map: PAINT } }] });
+const skinnable = modelFile(LOOK, record => { record.materialIds = [MATERIAL]; });
+
+test('a skin gives a model other materials on the same geometry', () => serving(
+  { [MODEL_PATH]: skinnable, [TEXTURE_PATH]: textureFile(), [PAINT_PATH]: textureFile(), '/local/skin/77': painted },
+  async (library, asked) => {
+    const [plain, dressed, again] = await Promise.all(['one', 'one|skin:77', 'one|skin:77'].map(key => library.acquire(key)));
+    const [part] = modelParts(plain.scene, 'none').parts, [other] = modelParts(dressed.scene, 'none').parts;
+    assert.equal(again.scene, dressed.scene);
+    assert.equal(other.geometry, part.geometry);
+    assert.equal(other.levels, part.levels);
+    assert.notEqual(other.material, part.material);
+    assert.equal(dressed.skinMissing, undefined);
+    assert.deepEqual(dressed.bounds, plain.bounds);
+    for (const path of [MODEL_PATH, PAINT_PATH, '/local/skin/77']) assert.equal(asked.filter(name => name === path).length, 1, path);
+
+    // The same skin for a mesh that the caller draws, such as clothes on a body.
+    const materials = (await library.skinMaterials('77', ['e'.repeat(32), MATERIAL]))!;
+    assert.deepEqual(materials.materials, [undefined, other.material]);
+    materials.release();
+    materials.release();
+    let freed = false;
+    part.geometry.addEventListener('dispose', () => { freed = true; });
+    for (const handle of [plain, dressed, again]) handle.release();
+    assert.equal(freed, false, 'an idle model keeps its geometry');
+  },
+  { one: LOCAL_ONLY },
+));
+
+test('a skin that the game does not have leaves the usual look', () => serving(
+  { [MODEL_PATH]: skinnable, [TEXTURE_PATH]: textureFile(), '/local/skin/78': painted },
+  async library => {
+    const plain = await library.acquire('one');
+    // Neither the skin itself nor one of its pictures may be there.
+    for (const id of ['77', '78']) {
+      const handle = await library.acquire(`one|skin:${id}`);
+      assert.equal(handle.skinMissing, true, id);
+      assert.equal(modelParts(handle.scene, 'none').parts[0].material, modelParts(plain.scene, 'none').parts[0].material);
+      handle.release();
+    }
+    assert.equal(await library.skinMaterials('77', [MATERIAL]), undefined);
+    assert.equal(await library.skinMaterials('0', [MATERIAL]), undefined);
+    plain.release();
+  },
+  { one: LOCAL_ONLY },
+));
+
+test('a skin can put another model in the place of the item', () => serving(
+  {
+    [MODEL_PATH]: skinnable, [TEXTURE_PATH]: textureFile(), '/local/model/assets/c': modelFile({ ...LOOK, name: 'other' }),
+    '/local/skin/9': skinFile({ item: 'box', paints: [], redirect: { item: 'chest', entity: 'assets/c.prefab', world: null } }),
+    '/local/skin/10': skinFile({ item: 'box', paints: [], redirect: { item: 'gone', entity: 'assets/gone.prefab', world: null } }),
+  },
+  async library => {
+    const [plain, chest, gone] = await Promise.all(['one', 'one|skin:9', 'one|skin:10'].map(key => library.acquire(key)));
+    const other = await library.acquire('game:assets/c');
+    assert.equal(chest.scene, other.scene);
+    assert.equal(gone.scene, plain.scene, 'the item itself is the reserve');
+    assert.equal((await library.skinMaterials('9', []))?.redirect?.item, 'chest');
+    for (const handle of [plain, chest, gone, other]) handle.release();
+  },
+  { one: LOCAL_ONLY },
+));
+
+test('a texture stays when another limit gives the same picture', () => {
+  assert.ok(samePicture(8, 512, 256), 'small enough for both');
+  assert.ok(samePicture(128, 512, 1024), 'the game has nothing finer');
+  assert.ok(!samePicture(512, 512, 1024), 'there may be a finer one');
+  assert.ok(!samePicture(512, 512, 256), 'too large');
+});

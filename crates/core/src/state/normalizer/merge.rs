@@ -562,6 +562,7 @@ mod tests {
             player: Some(Box::new(crate::contract::PlayerComponent {
                 steam_id: Req::null(),
                 name: Req(Some("Bob".to_owned())),
+                appearance: None,
             })),
             ..Default::default()
         };

@@ -3,7 +3,7 @@ import { ConnectionLines } from './connectionLines.ts';
 import { ConnectionRegistry, connectionEndpoints } from './connections.ts';
 import type { ConnectionGeometry, ConnectionVisual } from './connections.ts';
 import type { EntityState } from '../replay/types.ts';
-import type { Pose } from './poses.ts';
+import type { Poses } from './worldDiff.ts';
 
 /** The IO connection registry and the line buffer that draws it. */
 export class ConnectionLayer {
@@ -12,6 +12,9 @@ export class ConnectionLayer {
   private endpointSet = new Set<string>();
   private readonly geometryByKey = new Map<string, ConnectionGeometry>();
   private readonly lines: ConnectionLines;
+  private enabled = false;
+  /** Lays the lines when somebody looks at them. */
+  private late?: () => void;
 
   constructor(parent: THREE.Group) {
     this.lines = new ConnectionLines(parent);
@@ -20,7 +23,10 @@ export class ConnectionLayer {
 
   get connections(): readonly ConnectionVisual[] { return this.list; }
 
-  get geometry(): ReadonlyMap<string, ConnectionGeometry> { return this.geometryByKey; }
+  get geometry(): ReadonlyMap<string, ConnectionGeometry> {
+    this.late?.();
+    return this.geometryByKey;
+  }
 
   get endpoints(): ReadonlySet<string> { return this.endpointSet; }
 
@@ -35,6 +41,7 @@ export class ConnectionLayer {
     this.list = [];
     this.endpointSet.clear();
     this.geometryByKey.clear();
+    this.late = undefined;
   }
 
   /** Rebuild the public list and endpoint set from the registry. */
@@ -44,13 +51,13 @@ export class ConnectionLayer {
   }
 
   /** Re-lay the lines only when the topology changed or a current/former
-   * endpoint touched the recompute set. */
+   * endpoint touched the recompute set. Hidden lines wait until they are needed. */
   relay(
     topologyDirty: boolean,
     recompute: ReadonlySet<string>,
     priorEndpoints: ReadonlySet<string>,
     matrices: ReadonlyMap<string, THREE.Matrix4>,
-    poses: ReadonlyMap<string, Pose>,
+    poses: Poses,
     hasVisual: (key: string) => boolean,
   ): void {
     let needsLines = topologyDirty;
@@ -60,13 +67,16 @@ export class ConnectionLayer {
       }
     }
     if (topologyDirty) this.rebuild();
-    if (needsLines) this.lay(matrices, poses, hasVisual);
+    if (!needsLines) return;
+    this.late = () => { this.lay(matrices, poses, hasVisual); };
+    if (this.enabled) this.late();
   }
 
   /** Record each link's geometry availability and upload the line buffer. A
    * placed visual supplies its rendered matrix; a row with no visual falls back
    * to the resolved pose, such as an excluded prefab. */
-  lay(matrices: ReadonlyMap<string, THREE.Matrix4>, poses: ReadonlyMap<string, Pose>, hasVisual: (key: string) => boolean): void {
+  lay(matrices: ReadonlyMap<string, THREE.Matrix4>, poses: Poses, hasVisual: (key: string) => boolean): void {
+    this.late = undefined;
     this.geometryByKey.clear();
     const placed = (key: string): boolean => matrices.has(key) || (!hasVisual(key) && poses.has(key));
     for (const link of this.list) {
@@ -75,7 +85,11 @@ export class ConnectionLayer {
     this.lines.set(this.list, matrices, poses, hasVisual);
   }
 
-  setEnabled(show: boolean): void { this.lines.setEnabled(show); }
+  setEnabled(show: boolean): void {
+    this.enabled = show;
+    if (show) this.late?.();
+    this.lines.setEnabled(show);
+  }
 
   dispose(parent: THREE.Group): void { this.lines.dispose(parent); }
 }

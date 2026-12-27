@@ -3,6 +3,8 @@ import { trustedLevels } from './detailLevels.ts';
 import { InstanceBatch } from './instanceBatch.ts';
 import type { AssetHandle, Bounds } from './assets.ts';
 import type { LoadPriority } from './loadQueue.ts';
+import type { PrefabScene } from './world/sceneFile.ts';
+import type { ShellModel } from './localModels.ts';
 
 /** Where models come from. A source that has some models in memory hands those
  * out at once, so they never show a placeholder. */
@@ -10,6 +12,11 @@ export interface ModelSource {
   acquire(key: string, priority?: LoadPriority): Promise<AssetHandle>;
   loadedBounds?(key: string): Bounds | undefined;
   acquireLoaded?(key: string): AssetHandle | undefined;
+  /** What a map prefab consists of. Undefined when the game is not installed. */
+  prefabScene?(prefabId: number): Promise<PrefabScene> | undefined;
+  /** The coarse stand-in of a large prefab, without the levels finer than `finest`.
+   * The caller disposes its geometry. */
+  shell?(name: string, finest: number): Promise<ShellModel>;
 }
 
 /** One loaded model shared by a set of render keys, with its instanced batch.
@@ -30,6 +37,9 @@ export class ModelGroup {
   get bounds(): Bounds | undefined {
     return this.handle?.bounds;
   }
+
+  /** The game files do not have the skin of this model. */
+  get skinMissing(): boolean { return this.handle?.skinMissing === true; }
 
   /** Acquire the model once. A model in memory is attached before this returns.
    * Otherwise `settled` runs after attach or error; a stale reply (the owner

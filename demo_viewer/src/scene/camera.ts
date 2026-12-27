@@ -1,142 +1,193 @@
 import * as THREE from 'three';
+import type { Vec3 } from '../replay/types.ts';
 
-const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight']);
-const JUMP_DISTANCE = 2;
 /** Default fly speed in metres per second and default vertical field of view in
- * degrees. The Camera panel shows the same defaults. */
-export const DEFAULT_CAMERA_SPEED = 25;
+ * degrees. The settings show the same defaults. */
+export const DEFAULT_CAMERA_SPEED = 12;
 export const DEFAULT_CAMERA_FOV = 60;
+export const MIN_CAMERA_SPEED = 0.25;
+export const MAX_CAMERA_SPEED = 300;
+/** Fly speeds in metres per second that the settings stop at. */
+export const FLY_SPEEDS: readonly number[] = [0.25, 0.5, 1, 2, 3, 5, 8, 12, 18, 25, 40, 60, 90, 140, 200, 300];
 
-/** Look rotation in radians per dragged pixel in free-fly and orbit mode. */
-const FLY_LOOK_SENSITIVITY = 0.0032;
-const ORBIT_LOOK_SENSITIVITY = 0.005;
-/** Orbit zoom distance bounds in metres. */
-const ORBIT_MIN_DISTANCE = 1.5;
-const ORBIT_MAX_DISTANCE = 60;
+/** Look rotation in radians per pixel, before the sensitivity setting. It is the same for
+ * every camera. */
+const LOOK = 0.0032;
+/** A larger turn from one event is a glitch of the locked mouse, not a hand movement. */
+const MAX_TURN = Math.PI / 2;
+/** Distance of the follow camera in metres, until the user has another one. */
+const FOLLOW_DISTANCE = 4;
+export const MIN_FOLLOW_DISTANCE = 1.5;
+export const MAX_FOLLOW_DISTANCE = 60;
+/** One notch of the wheel changes the distance by this factor. */
+const DISTANCE_STEP = 1.2;
+/** Smallest distance to the player when the ground is in the way. */
+const ORBIT_LEAST = 0.1;
+/** What is this near to the player always shows, in metres. */
+const LEAST_OPEN = 0.4;
+/** Less than this many metres before the camera need no cut. */
+const LEAST_CUT = 0.2;
 /** Pitch clamp: stay just short of straight up or straight down, where the yaw
  * axis is undefined and the view flips. */
 const FLY_PITCH_LIMIT = Math.PI / 2 - 0.01;
 const ORBIT_PITCH_LIMIT = Math.PI / 2 - 0.02;
+/** The follow camera starts at least this far above the player, in radians. */
+const FOLLOW_PITCH_MIN = 0.2, FOLLOW_PITCH_MAX = 0.9;
+/** Where the follow camera looks for an open place: around the player, first low and then
+ * high, in degrees. */
+const TRY_AROUND: readonly number[] = [35, -35, 70, -70, 110, -110, 180];
+const TRY_ABOVE: readonly number[] = [20, 45];
+/** Metres without a wall that make a place open. */
+const OPEN_ROOM = 2.5;
+/** Where the free camera looks at explosions from: this far away and this far above, in
+ * metres. The base around them may begin this far before them. */
+const OVERLOOK_AWAY = 35, OVERLOOK_ABOVE = 20, OVERLOOK_BASE = 12;
+/** Rates of the smoothing, per second. */
+const FLY_EASE = 16, FOCUS_EASE = 12, DISTANCE_EASE = 12, EYE_EASE = 60, ZOOM_OUT_EASE = 5, ZOOM_IN_EASE = 30, OPEN_EASE = 25, CLOSE_EASE = 4;
+/** Up to this playback speed player view shows each recorded aim exactly. */
+const EXACT_PACE = 0.5;
+/** A target that jumps farther than this (metres) is a seek or a teleport. */
+const SNAP_DISTANCE = 12;
+/** Hands and weapon belong to the view of the player. They go when the user looks this
+ * far away from it. */
+const HANDS_ANGLE = THREE.MathUtils.degToRad(3);
 
-/** Pose 2 m behind the target along the given view orientation, looking at
- * the target. Deterministic and side-effect free; unit-tested. */
-export function jumpPose(
-  orientation: THREE.Quaternion,
-  target: [number, number, number],
-): { position: [number, number, number]; quaternion: THREE.Quaternion } {
-  if (!target.every(Number.isFinite)) throw new RangeError('jump target must be finite');
+const FORWARD: readonly string[] = ['KeyW'], BACK: readonly string[] = ['KeyS'], LEFT: readonly string[] = ['KeyA'], RIGHT: readonly string[] = ['KeyD'];
+const UP: readonly string[] = ['ShiftLeft', 'ShiftRight'], DOWN: readonly string[] = ['KeyC', 'ControlLeft', 'ControlRight'];
+/** Keys that move the free camera. The first ones also leave a player. */
+export const FLY_KEYS: ReadonlySet<string> = new Set([...FORWARD, ...BACK, ...LEFT, ...RIGHT]);
+export const HEIGHT_KEYS: ReadonlySet<string> = new Set([...UP, ...DOWN]);
+
+/** `free` flies, `orbit` circles a player, `eyes` stands at the head of a player. */
+export type CameraRig = 'free' | 'orbit' | 'eyes';
+
+/** Pose at a distance from the target that keeps the horizontal view direction.
+ * The camera looks down on the target, so the ground does not hide it. */
+export function orbitStart(orientation: THREE.Quaternion, least = FOLLOW_PITCH_MIN, most = FOLLOW_PITCH_MAX): { yaw: number; pitch: number } {
   const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(orientation);
-  const position = new THREE.Vector3().fromArray(target).addScaledVector(forward, -JUMP_DISTANCE);
-  const quaternion = new THREE.Quaternion().setFromRotationMatrix(
-    new THREE.Matrix4().lookAt(position, new THREE.Vector3().fromArray(target), new THREE.Vector3(0, 1, 0)),
-  );
-  return { position: [position.x, position.y, position.z], quaternion };
+  return {
+    yaw: Math.atan2(-forward.x, -forward.z),
+    pitch: THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(-forward.y, -1, 1)), least, most),
+  };
 }
 
-/** Independent fly controls. Call update while paused as well as during playback.
- * Drag with either mouse button to look. WASD flies; Shift rises; Ctrl descends.
- * The scene owns framing/lookAt, viewport aspect, and terrain controls.
- */
+/** Fly speed after some notches of the wheel. */
+export function wheelSpeed(speed: number, steps: number): number {
+  let value = speed;
+  for (let i = 0; i < Math.abs(steps); i++) {
+    value = steps > 0 ? FLY_SPEEDS.find(step => step > value) ?? MAX_CAMERA_SPEED : FLY_SPEEDS.filter(step => step < value).at(-1) ?? MIN_CAMERA_SPEED;
+  }
+  return value;
+}
+
+function orbitDirection(yaw: number, pitch: number, out: THREE.Vector3): THREE.Vector3 {
+  return out.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+}
+
+type Angles = [yaw: number, pitch: number];
+
+/** The first of some places with `enough` free metres, else the one with the most. */
+function mostOpen(places: readonly Angles[], enough: number, metresAt: (...angles: Angles) => number): Angles {
+  let best = places[0]!, most = -Infinity;
+  for (const place of places) {
+    const metres = metresAt(...place);
+    if (metres <= most) continue;
+    [best, most] = [place, metres];
+    if (metres >= enough) break;
+  }
+  return best;
+}
+
+/** The camera of the viewer. Call `update` while paused as well as during playback. It
+ * knows neither the mouse nor the keyboard: the page turns it and says which keys move it. */
 export class FlyCamera {
   readonly camera = new THREE.PerspectiveCamera(DEFAULT_CAMERA_FOV, 1, 0.1, 30_000);
-  private readonly canvas: HTMLCanvasElement;
+  /** Look speed relative to the default. */
+  sensitivity = 1;
+  /** Mouse forward looks down. */
+  invert = false;
+  /** Playback speed, or zero while the replay stands still. */
+  pace = 0;
+  /** Shortens the way from the focus to the camera when the ground blocks it. */
+  clearance: ((focus: THREE.Vector3, direction: THREE.Vector3, distance: number) => number) | undefined;
+  /** Metres of the same way up to the first wall. */
+  walls: ((focus: THREE.Vector3, direction: THREE.Vector3, distance: number) => number) | undefined;
+  /** Free metres of `distance` in a direction that the camera has not tried yet. Less than
+   * `enough` need not be exact. */
+  room: ((focus: THREE.Vector3, direction: THREE.Vector3, distance: number, enough: number) => number) | undefined;
+  /** Free metres of the way back to a point from a place at `distance` in a direction. */
+  outside: ((focus: THREE.Vector3, direction: THREE.Vector3, distance: number) => number) | undefined;
+
   private readonly isEditing: (target: unknown) => boolean;
-  private readonly listeners = new AbortController();
   private readonly keys = new Set<string>();
   private readonly euler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly move = new THREE.Vector3();
+  private readonly velocity = new THREE.Vector3();
   private readonly forward = new THREE.Vector3();
   private readonly right = new THREE.Vector3();
-  private pointer: number | null = null;
-  private lastX = 0;
-  private lastY = 0;
+  private rigValue: CameraRig = 'free';
   private speedValue = DEFAULT_CAMERA_SPEED;
-  private disposed = false;
-  // Orbit (follow) mode: the camera circles the focus point at a distance;
-  // drag adjusts yaw/pitch, the wheel zooms. Free-fly input is suspended.
-  private orbitOn = false;
   private readonly orbitTarget = new THREE.Vector3(); // desired focus (player spot)
   private readonly orbitFocus = new THREE.Vector3();  // smoothed focus the rig tracks
   private readonly orbitOffset = new THREE.Vector3();
   private orbitYaw = 0;
   private orbitPitch = 0;
-  private orbitDistance = 6;
+  /** Distance that the user wants, and the same on its smooth way there. */
+  private wantedDistance = FOLLOW_DISTANCE;
+  private orbitDistance = FOLLOW_DISTANCE;
+  /** Distance that draws. It is shorter than `orbitDistance` above rising ground. */
+  private shownDistance = FOLLOW_DISTANCE;
+  /** Metres before the player that show. Farther away the walls are cut off. */
+  private open = Infinity;
+  /** The follow camera takes its place at once. */
+  private orbitFresh = false;
+  private readonly eye = new THREE.Vector3();
+  /** Where the player looks, and if the recording says it. */
+  private readonly eyeTurn = new THREE.Quaternion();
+  private eyeKnown = false;
+  /** The user looks around from the head of the player. */
+  private ownTurn = false;
+  private eyeFresh = true;
 
-  constructor(canvas: HTMLCanvasElement, isEditing: (target: unknown) => boolean) {
-    this.canvas = canvas;
+  constructor(isEditing: (target: unknown) => boolean) {
     this.isEditing = isEditing;
-    const signal = this.listeners.signal;
-    canvas.addEventListener('contextmenu', event => event.preventDefault(), { signal });
-    canvas.addEventListener('pointerdown', event => {
-      if (event.button !== 0 && event.button !== 2) return;
-      // Suppress native text selection/drag first: setPointerCapture below
-      // can throw for a dead pointer, which must not skip this.
-      event.preventDefault();
-      this.pointer = event.pointerId;
-      this.lastX = event.clientX;
-      this.lastY = event.clientY;
-      this.euler.setFromQuaternion(this.camera.quaternion, 'YXZ');
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch (error) {
-        // The pointer is already inactive. The drag still tracks over the canvas.
-        console.warn('camera pointer capture unavailable', error);
-      }
-      // A click in the scene ends UI typing without changing the UI's tab order.
-      if (this.isEditing(document.activeElement)) (document.activeElement as HTMLElement).blur();
-    }, { signal });
-    canvas.addEventListener('pointermove', event => {
-      if (this.pointer !== event.pointerId) return;
-      if (this.orbitOn) {
-        this.orbitYaw -= (event.clientX - this.lastX) * ORBIT_LOOK_SENSITIVITY;
-        this.orbitPitch = THREE.MathUtils.clamp(this.orbitPitch - (event.clientY - this.lastY) * ORBIT_LOOK_SENSITIVITY, -ORBIT_PITCH_LIMIT, ORBIT_PITCH_LIMIT);
-        this.applyOrbit();
-      } else {
-        this.euler.y -= (event.clientX - this.lastX) * FLY_LOOK_SENSITIVITY;
-        this.euler.x = THREE.MathUtils.clamp(this.euler.x - (event.clientY - this.lastY) * FLY_LOOK_SENSITIVITY, -FLY_PITCH_LIMIT, FLY_PITCH_LIMIT);
-        this.camera.quaternion.setFromEuler(this.euler);
-      }
-      this.lastX = event.clientX;
-      this.lastY = event.clientY;
-    }, { signal });
-    canvas.addEventListener('pointerup', this.stopPointer, { signal });
-    canvas.addEventListener('pointercancel', this.stopPointer, { signal });
-    canvas.addEventListener('lostpointercapture', this.stopPointer, { signal });
-    // Without pointer capture the pointerup can arrive outside the canvas. End
-    // the drag on pointerleave so a lost capture cannot leave it stuck.
-    canvas.addEventListener('pointerleave', this.stopPointer, { signal });
-    canvas.addEventListener('wheel', event => {
-      if (!this.orbitOn) return;
-      event.preventDefault();
-      this.orbitDistance = Math.min(ORBIT_MAX_DISTANCE, Math.max(ORBIT_MIN_DISTANCE, this.orbitDistance * Math.exp(event.deltaY * 0.001)));
-      this.applyOrbit();
-    }, { signal, passive: false });
-    window.addEventListener('keydown', event => {
-      if (this.isEditing(event.target) || this.isEditing(document.activeElement) || event.altKey || event.metaKey) return;
-      // Ctrl and Meta belong to browser shortcuts for letter keys (Ctrl+W, Ctrl+S).
-      const controlKey = event.code === 'ControlLeft' || event.code === 'ControlRight';
-      if (event.ctrlKey && !controlKey) {
-        // The held Ctrl belongs to a shortcut, not to descend.
-        this.keys.delete('ControlLeft');
-        this.keys.delete('ControlRight');
-        return;
-      }
-      if (MOVE_KEYS.has(event.code)) {
-        this.keys.add(event.code);
-        event.preventDefault();
-      }
-    }, { signal });
-    window.addEventListener('keyup', event => {
-      this.keys.delete(event.code);
-    }, { signal });
-    window.addEventListener('blur', this.clearInput, { signal });
-    document.addEventListener('focusin', event => {
-      if (this.isEditing(event.target)) this.clearInput();
-    }, { signal });
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) this.clearInput();
-    }, { signal });
   }
+
+  // ---------------------- mouse and keys ----------------------
+
+  /** Turn by a movement of the mouse in pixels. */
+  turn(dx: number, dy: number): void {
+    const angle = (pixels: number): number => THREE.MathUtils.clamp(pixels * LOOK * this.sensitivity, -MAX_TURN, MAX_TURN);
+    const right = angle(dx), down = angle(this.invert ? -dy : dy);
+    if (this.rigValue === 'orbit') {
+      this.orbitYaw -= right;
+      this.orbitPitch = THREE.MathUtils.clamp(this.orbitPitch + down, -ORBIT_PITCH_LIMIT, ORBIT_PITCH_LIMIT);
+      this.applyOrbit();
+      return;
+    }
+    this.euler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+    this.euler.y -= right;
+    this.euler.x = THREE.MathUtils.clamp(this.euler.x - down, -FLY_PITCH_LIMIT, FLY_PITCH_LIMIT);
+    this.euler.z = 0;
+    this.camera.quaternion.setFromEuler(this.euler);
+  }
+
+  /** These keys are down and move the free camera until `drop`. */
+  hold(codes: Iterable<string>): void { for (const code of codes) this.keys.add(code); }
+
+  drop(code: string): void { this.keys.delete(code); }
+
+  /** Forget held keys, for example when a menu takes the keyboard. */
+  clearInput(): void {
+    this.keys.clear();
+    this.velocity.set(0, 0, 0);
+  }
+
+  private held(codes: readonly string[]): boolean { return codes.some(code => this.keys.has(code)); }
+
+  // ---------------------- values ----------------------
+
+  get rig(): CameraRig { return this.rigValue; }
 
   get speed(): number { return this.speedValue; }
 
@@ -144,6 +195,24 @@ export class FlyCamera {
     if (!Number.isFinite(value) || value < 0) throw new RangeError('camera speed must be finite and nonnegative');
     this.speedValue = value;
   }
+
+  /** Distance of the follow camera that the user wants. */
+  get distance(): number { return this.wantedDistance; }
+
+  set distance(value: number) {
+    if (!Number.isFinite(value)) throw new RangeError('follow distance must be finite');
+    this.wantedDistance = THREE.MathUtils.clamp(value, MIN_FOLLOW_DISTANCE, MAX_FOLLOW_DISTANCE);
+  }
+
+  /** Go some notches of the wheel away from the player, or towards the player. Towards
+   * starts where the camera is, which beside a hill is nearer than wanted. */
+  changeDistance(steps: number): void {
+    const from = steps < 0 && this.squeezed ? Math.min(this.shownDistance, this.wantedDistance) : this.wantedDistance;
+    this.distance = from * DISTANCE_STEP ** steps;
+  }
+
+  /** The ground holds the follow camera near the player. */
+  private get squeezed(): boolean { return this.shownDistance < this.orbitDistance - 0.01; }
 
   get fov(): number { return this.camera.fov; }
 
@@ -155,108 +224,189 @@ export class FlyCamera {
     this.camera.updateProjectionMatrix();
   }
 
-  get position(): [number, number, number] {
+  /** How many times larger things look than without a sight. */
+  set zoom(value: number) {
+    if (value === this.camera.zoom) return;
+    this.camera.zoom = value;
+    this.camera.updateProjectionMatrix();
+  }
+
+  get position(): Vec3 {
     return this.camera.position.toArray();
   }
 
-  setPosition(value: [number, number, number]): void {
+  setPosition(value: Vec3): void {
     if (!value.every(Number.isFinite)) throw new RangeError('camera position must be finite');
     this.camera.position.fromArray(value);
+    this.velocity.set(0, 0, 0);
   }
 
-  /** Jump to 2 m from the target, keeping the current view direction. In
-   * orbit mode the focus snaps to the target and the distance resets. */
-  frameTarget(value: [number, number, number]): void {
-    if (!value.every(Number.isFinite)) throw new RangeError('jump target must be finite');
-    if (this.orbitOn) {
-      this.orbitTarget.fromArray(value);
-      this.orbitFocus.copy(this.orbitTarget);
-      this.orbitDistance = JUMP_DISTANCE;
-      this.applyOrbit();
-      return;
-    }
-    const pose = jumpPose(this.camera.quaternion, value);
-    this.camera.position.fromArray(pose.position);
-    this.camera.quaternion.copy(pose.quaternion);
+  // ---------------------- rigs ----------------------
+
+  /** Fly freely from the current spot and view direction. */
+  free(): void {
+    if (this.rigValue === 'free') return;
+    this.rigValue = 'free';
+    this.velocity.set(0, 0, 0);
+    this.euler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+    this.euler.z = 0;
+    this.camera.quaternion.setFromEuler(this.euler);
   }
 
-  /** Enter/leave orbit mode around a focus point (renderer space). The first
-   * entry derives yaw/pitch/distance from the current camera offset, so the
-   * camera does not jump to a fixed pose. Distances outside the orbit bounds
-   * clamp, which moves the camera closer or further on entry. Call with a fresh
-   * focus each frame to track. The rig eases toward the focus in update(), which
-   * glides over stepwise replay positions instead of snapping between them. */
-  setOrbitTarget(value: [number, number, number] | null): void {
-    if (value === null) { this.orbitOn = false; return; }
-    this.orbitTarget.fromArray(value);
-    if (!this.orbitOn) {
-      this.orbitOn = true;
-      // Start at the focus: the rig must not glide in from the old position.
-      this.orbitFocus.copy(this.orbitTarget);
-      this.orbitOffset.copy(this.camera.position).sub(this.orbitTarget);
-      const length = this.orbitOffset.length();
-      this.orbitDistance = Math.min(ORBIT_MAX_DISTANCE, Math.max(ORBIT_MIN_DISTANCE, length));
-      this.orbitYaw = Math.atan2(this.orbitOffset.x, this.orbitOffset.z);
-      this.orbitPitch = THREE.MathUtils.clamp(Math.asin(Math.max(-1, Math.min(1, this.orbitOffset.y / Math.max(length, 1e-6)))), -ORBIT_PITCH_LIMIT, ORBIT_PITCH_LIMIT);
+  /** Circle a point, from now on and without a flight there. The camera keeps its
+   * direction when the place behind the player is open, else it looks for a better one.
+   * `exact`: it keeps the direction anyway. */
+  orbit(focus: Vec3, exact = false): void {
+    if (!focus.every(Number.isFinite)) throw new RangeError('orbit focus must be finite');
+    if (this.rigValue !== 'orbit') {
+      const start = exact ? orbitStart(this.camera.quaternion, -ORBIT_PITCH_LIMIT, ORBIT_PITCH_LIMIT) : orbitStart(this.camera.quaternion);
+      this.orbitYaw = start.yaw;
+      this.orbitPitch = start.pitch;
+      this.rigValue = 'orbit';
     }
+    this.orbitDistance = this.shownDistance = this.wantedDistance;
+    this.orbitFresh = true;
+    this.orbitTarget.fromArray(focus);
+    this.orbitFocus.copy(this.orbitTarget);
+    if (!exact) this.findOpenPlace();
     this.applyOrbit();
   }
 
+  private findOpenPlace(): void {
+    const { room, orbitYaw, orbitPitch, wantedDistance: distance } = this;
+    if (!room) return;
+    const places: Angles[] = [[orbitYaw, orbitPitch]];
+    for (const above of TRY_ABOVE) for (const around of TRY_AROUND) places.push([orbitYaw + THREE.MathUtils.degToRad(around), THREE.MathUtils.degToRad(above)]);
+    const enough = Math.min(OPEN_ROOM, distance);
+    [this.orbitYaw, this.orbitPitch] = mostOpen(places, enough, (yaw, pitch) => room(this.orbitFocus, orbitDirection(yaw, pitch, this.orbitOffset), distance, enough));
+  }
+
+  /** Move the point that the camera circles. */
+  track(focus: Vec3): void {
+    this.orbitTarget.fromArray(focus);
+    if (this.orbitTarget.distanceTo(this.orbitFocus) > SNAP_DISTANCE) this.orbitFocus.copy(this.orbitTarget);
+  }
+
+  /** Stand at a pair of eyes. `direction` is where the player looks, a unit vector in
+   * renderer space, or null when nobody knows. `own`: the user looks around. `cut`: take
+   * the place at once, because the player or the time is another one. */
+  look(eye: Vec3, direction: Vec3 | null, { own, cut }: { own: boolean; cut: boolean }): void {
+    if (cut || this.rigValue !== 'eyes') this.eyeFresh = true;
+    this.rigValue = 'eyes';
+    this.eye.fromArray(eye);
+    this.ownTurn = own;
+    this.eyeKnown = direction !== null;
+    if (direction) {
+      this.euler.set(
+        THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(direction[1], -1, 1)), -FLY_PITCH_LIMIT, FLY_PITCH_LIMIT),
+        Math.atan2(-direction[0], -direction[2]), 0, 'YXZ');
+      this.eyeTurn.setFromEuler(this.euler);
+    }
+    if (this.eye.distanceTo(this.camera.position) > SNAP_DISTANCE) this.eyeFresh = true;
+  }
+
+  /** Where the player looks while the user looks around, or null when both are the same. */
+  get playerTurn(): THREE.Quaternion | null { return this.rigValue === 'eyes' && this.ownTurn && this.eyeKnown ? this.eyeTurn : null; }
+
+  /** The user looks so far away that the hands of the player are not in the picture. */
+  get awayFromPlayer(): boolean {
+    if (this.rigValue !== 'eyes' || !this.ownTurn) return false;
+    return !this.eyeKnown || this.camera.quaternion.angleTo(this.eyeTurn) > HANDS_ANGLE;
+  }
+
+  /** Go to an open place near a point, look at it, and fly on from there. */
+  frameTarget(focus: Vec3): void {
+    this.orbit(focus);
+    this.update(0);
+    this.free();
+  }
+
+  /** A place in the open with a view of a point from above. It keeps the present direction
+   * when nothing stands in the way. */
+  overlook(focus: Vec3): { position: Vec3; direction: Vec3 } {
+    const { outside } = this, point = new THREE.Vector3(...focus), way = new THREE.Vector3();
+    const distance = Math.hypot(OVERLOOK_AWAY, OVERLOOK_ABOVE), above = Math.atan2(OVERLOOK_ABOVE, OVERLOOK_AWAY), { yaw } = orbitStart(this.camera.quaternion);
+    const places = [0, ...TRY_AROUND].map((around): Angles => [yaw + THREE.MathUtils.degToRad(around), above]);
+    const best = outside ? mostOpen(places, distance - OVERLOOK_BASE, (...angles) => outside(point, orbitDirection(...angles, way), distance)) : places[0]!;
+    orbitDirection(...best, way);
+    return { position: point.addScaledVector(way, distance).toArray(), direction: way.negate().toArray() };
+  }
+
   private applyOrbit(): void {
-    const cosPitch = Math.cos(this.orbitPitch);
-    this.camera.position.set(
-      this.orbitFocus.x + this.orbitDistance * Math.sin(this.orbitYaw) * cosPitch,
-      this.orbitFocus.y + this.orbitDistance * Math.sin(this.orbitPitch),
-      this.orbitFocus.z + this.orbitDistance * Math.cos(this.orbitYaw) * cosPitch,
-    );
+    orbitDirection(this.orbitYaw, this.orbitPitch, this.orbitOffset);
+    this.camera.position.copy(this.orbitFocus).addScaledVector(this.orbitOffset, this.shownDistance);
     this.camera.lookAt(this.orbitFocus);
   }
 
+  /** Metres before the camera without walls, so that none of them hides the player. */
+  get cut(): number { return this.rigValue === 'orbit' && this.shownDistance - this.open > LEAST_CUT ? this.shownDistance - this.open : 0; }
+
+  /** The largest cut that is possible from here. */
+  get deepestCut(): number { return this.rigValue === 'orbit' ? Math.max(0, this.shownDistance - LEAST_OPEN) : 0; }
+
+  /** Distance between the follow camera and its player. */
+  get followDistance(): number { return this.shownDistance; }
+
   update(dtSeconds: number): void {
     if (!Number.isFinite(dtSeconds) || dtSeconds < 0) throw new RangeError('camera delta must be finite and nonnegative');
-    if (this.disposed) return;
-    // Following continues while a control has focus: only the fly keys belong to it.
-    if (this.orbitOn) {
-      // Ease the focus toward the target (~180 ms time constant). dt is
-      // clamped upstream, so a tab-switch cannot cause a long glide. A longer
-      // constant than the raw replay step blurs stepwise positions into a
-      // smooth rig motion instead of snapping from one recorded point to the
-      // next; drag/wheel still respond instantly (they adjust angles, not focus).
-      this.orbitFocus.lerp(this.orbitTarget, 1 - Math.exp(-dtSeconds * 5.5));
-      this.applyOrbit();
-      return; // orbit input (drag/wheel) replaces fly movement
-    }
-    if (this.isEditing(document.activeElement)) return;
+    // A bound camera moves on while a control has focus: only the fly keys belong to it.
+    if (this.rigValue === 'orbit') this.circle(dtSeconds);
+    else if (this.rigValue === 'eyes') this.stand(dtSeconds);
+    else this.fly(dtSeconds);
+  }
+
+  private circle(dtSeconds: number): void {
+    const ease = (rate: number): number => 1 - Math.exp(-dtSeconds * rate);
+    // In a fast replay the player must not run away from the camera.
+    this.orbitFocus.lerp(this.orbitTarget, ease(FOCUS_EASE * Math.max(1, this.pace)));
+    const { squeezed, shownDistance: last } = this;
+    this.orbitDistance += (this.wantedDistance - this.orbitDistance) * ease(DISTANCE_EASE);
+    if (!squeezed) this.shownDistance = this.orbitDistance;
+    this.applyOrbit();
+    // Ask for the whole way at once, not for a little more in every picture.
+    const way = Math.max(ORBIT_LEAST, this.clearance?.(this.orbitFocus, this.orbitOffset, Math.max(this.orbitDistance, this.wantedDistance)) ?? Infinity);
+    const free = Math.min(way, this.orbitDistance), before = this.shownDistance;
+    // Move back slowly, but show not even one picture from below the ground.
+    this.shownDistance = Math.min(way, before + (free - before) * (this.orbitFresh ? 1 : ease(free < before ? ZOOM_IN_EASE : ZOOM_OUT_EASE)));
+    this.applyOrbit();
+    this.openWalls(last, ease);
+    this.orbitFresh = false;
+  }
+
+  /** Move the cut to the first wall before the player. `last` is the distance of the
+   * picture before. */
+  private openWalls(last: number, ease: (rate: number) => number): void {
+    const distance = this.shownDistance;
+    const free = Math.max(LEAST_OPEN, this.walls?.(this.orbitFocus, this.orbitOffset, distance) ?? distance);
+    // Without a cut there is nothing to ease while the distance changes.
+    if (this.orbitFresh || (free >= distance && this.open > last - LEAST_CUT)) { this.open = free; return; }
+    const open = Math.min(this.open, distance);
+    this.open = open + (free - open) * ease(free < open ? OPEN_EASE : CLOSE_EASE);
+  }
+
+  private stand(dtSeconds: number): void {
+    // Lag would show a shot beside its target.
+    const exact = this.eyeFresh || this.pace <= EXACT_PACE;
+    const share = exact ? 1 : 1 - Math.exp(-dtSeconds * EYE_EASE * this.pace);
+    this.camera.position.lerp(this.eye, share);
+    if (!this.ownTurn) this.camera.quaternion.slerp(this.eyeTurn, share);
+    this.eyeFresh = false;
+  }
+
+  private fly(dtSeconds: number): void {
+    if (this.isEditing(document.activeElement)) { this.velocity.set(0, 0, 0); return; }
     this.forward.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
     this.right.set(1, 0, 0).applyQuaternion(this.camera.quaternion);
     this.move.set(0, 0, 0);
-    const rises = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-    if (this.keys.has('KeyW')) this.move.add(this.forward);
-    if (this.keys.has('KeyS')) this.move.sub(this.forward);
-    if (this.keys.has('KeyD')) this.move.add(this.right);
-    if (this.keys.has('KeyA')) this.move.sub(this.right);
-    if (rises) this.move.y += 1;
-    // Ctrl descends only alone: with a movement key it belongs to a browser shortcut.
-    const lateral = this.move.x !== 0 || this.move.z !== 0;
-    if (!rises && !lateral && (this.keys.has('ControlLeft') || this.keys.has('ControlRight'))) this.move.y -= 1;
-    if (this.move.lengthSq()) this.camera.position.addScaledVector(this.move.normalize(), this.speedValue * Math.min(dtSeconds, 0.1));
-  }
-
-  private readonly stopPointer = (): void => {
-    const pointer = this.pointer;
-    this.pointer = null;
-    if (pointer !== null && this.canvas.hasPointerCapture(pointer)) this.canvas.releasePointerCapture(pointer);
-  };
-
-  private readonly clearInput = (): void => {
-    this.keys.clear();
-    this.stopPointer();
-  };
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.clearInput();
-    this.listeners.abort();
+    if (this.held(FORWARD)) this.move.add(this.forward);
+    if (this.held(BACK)) this.move.sub(this.forward);
+    if (this.held(RIGHT)) this.move.add(this.right);
+    if (this.held(LEFT)) this.move.sub(this.right);
+    if (this.held(UP)) this.move.y += 1;
+    else if (this.held(DOWN)) this.move.y -= 1;
+    if (this.move.lengthSq()) this.move.normalize().multiplyScalar(this.speedValue);
+    this.velocity.lerp(this.move, 1 - Math.exp(-dtSeconds * FLY_EASE));
+    if (!this.move.lengthSq() && this.velocity.lengthSq() < 1e-4) this.velocity.set(0, 0, 0);
+    if (this.velocity.lengthSq()) this.camera.position.addScaledVector(this.velocity, Math.min(dtSeconds, 0.1));
   }
 }

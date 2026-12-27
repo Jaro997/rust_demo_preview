@@ -11,6 +11,7 @@ mod api;
 mod connections;
 mod http;
 mod local;
+mod stream;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -393,6 +394,9 @@ fn respond(connection: &Connection, request: &Request, site: &Site) -> Outcome {
     if !matches!(request.method, Method::Get | Method::Head) {
         return write_status(connection, 405, ALLOWED_METHODS);
     }
+    if request.target == stream::PATH {
+        return stream::serve(connection, request, &site.local);
+    }
     if request.target.starts_with(local::PREFIX) {
         return local::respond(connection, request, &site.local);
     }
@@ -637,7 +641,10 @@ mod tests {
         for target in [
             "/local/catalog.json",
             "/local/model/assets/box?level=1",
+            "/local/skin/3706950777",
+            "/local/skin/-1",
             "/local/texture/00s?limit=256",
+            "/local/ground/layers?limit=256",
             "/local/%2e%2e/secret.txt",
         ] {
             let response = http_get(port, target);

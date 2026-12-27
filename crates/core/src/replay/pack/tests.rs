@@ -87,6 +87,52 @@ fn a_demo_comes_back_with_its_bytes_name_and_time() {
 }
 
 #[test]
+fn the_ground_part_is_packed_and_a_file_without_it_opens() {
+    use crate::replay::export::test_helpers::synthetic_terrain;
+    use crate::terrain::{PreparedMap, ground_sample};
+
+    let sample = Sample::new(test_demo(3_000));
+    for ground in [true, false] {
+        let load = |_: &Header, _: &[u8]| {
+            let mut terrain = synthetic_terrain();
+            terrain.ground = terrain.ground.filter(|_| ground);
+            Ok(Some(Arc::new(PreparedMap {
+                terrain: Arc::new(terrain),
+                decor: Arc::from([]),
+            })))
+        };
+        let full = PackContents::Full;
+        pack_demo(&sample.demo, &sample.pack, full, load, &|_| ()).expect("converts");
+        let pack = sample.open();
+        pack.verify().expect("intact");
+        let view = pack.index.view.as_ref().expect("a replay");
+        assert!(view.terrain.is_some());
+        let part = view.ground.map(|part| {
+            let bytes = pack.blocks.block(Codec::Gzip, part);
+            bytes.expect("the ground part")
+        });
+        assert_eq!(part, ground.then(ground_sample));
+        // A file from before the ground part has no such field at all.
+        let index = serde_json::to_value(&pack.index).expect("json");
+        assert_eq!(index["view"].get("ground").is_some(), ground);
+    }
+}
+
+#[test]
+fn a_replay_of_an_older_version_still_plays() {
+    let sample = Sample::new(test_demo(3_000));
+    sample.convert(PackContents::Full).expect("converts");
+    let mut pack = sample.open();
+    let mut at_version = |version: u32| {
+        pack.index.view.as_mut().expect("a replay").version = version;
+        assert_eq!(pack.is_playable(), pack.manifest().is_ok());
+        pack.is_playable()
+    };
+    assert!((1..=4).all(&mut at_version));
+    assert!(!at_version(0) && !at_version(5));
+}
+
+#[test]
 fn a_pack_can_be_converted_again_in_place() {
     let sample = Sample::new(test_demo(3_000));
     sample.convert(PackContents::Original).expect("converts");
@@ -300,6 +346,15 @@ fn a_file_of_the_first_layout_version_still_opens() {
     assert_eq!(pack.read_demo().expect("demo"), test_demo(65_000));
     let replay = ReplayArchive::open(&fixture("small.rustreplay")).expect("replay opens");
     assert_eq!(pack.duration_ms(), Some(replay.manifest().duration_ms));
+}
+
+#[test]
+fn only_a_new_file_says_that_it_lists_all_deaths() {
+    let old = PackFile::open(&fixture("small.rustpack")).expect("opens");
+    assert!(!old.lists_all_deaths());
+    let sample = Sample::new(test_demo(3_000));
+    sample.convert(PackContents::Replay).expect("converts");
+    assert!(sample.open().lists_all_deaths());
 }
 
 /// Run this after a new layout version, and keep the old file as another test.

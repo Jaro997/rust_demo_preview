@@ -19,11 +19,11 @@ use self::links::LinkIndex;
 use self::transform::{partial_from_position, partial_from_tick};
 use super::world::World;
 use crate::contract::{
-    ComponentMap, ContractError, CoverageGap, EntityKey, Event, EventSource, PatchEvent,
-    validate_event_fields,
+    ComponentMap, ComponentName, ContractError, CoverageGap, EmoteComponent, EntityKey, Event,
+    EventSource, ModelStateComponent, PatchEvent, RpsResult, validate_event_fields,
 };
 use crate::decode::{
-    Observation, ObservationBody, PartialComponents, PositionPayload, TickPayload,
+    EmoteChange, Observation, ObservationBody, PartialComponents, PositionPayload, TickPayload,
 };
 use crate::demo::Header;
 use crate::limits::MAX_COLLECTION;
@@ -94,6 +94,8 @@ pub(crate) struct Normalizer {
     inventory: InventoryRoles,
     gaps: GapLog,
     unbound_ticks: u64,
+    /// Signals of entities that are not in the world.
+    lost_signals: u64,
 }
 
 /// Replay position in the source record stream.
@@ -144,7 +146,13 @@ pub(super) struct RecorderBinding {
     recorder_network: Option<u64>,
     /// The header gave a usable ID, so nothing else may name the recorder.
     named_by_header: bool,
+    /// Time of the last recorder tick with a model state.
+    tick_state_ms: Option<u64>,
 }
+
+/// For this long after a tick with a model state, the ticks own the model state
+/// of the recorder.
+const TICK_STATE_MS: u64 = 1_000;
 
 impl RecorderBinding {
     fn new(local_client_id: Option<u64>) -> Self {
@@ -152,6 +160,7 @@ impl RecorderBinding {
             local_client_id,
             recorder_network: None,
             named_by_header: local_client_id.is_some_and(|id| id != 0),
+            tick_state_ms: None,
         }
     }
 
@@ -177,6 +186,15 @@ impl RecorderBinding {
         if self.recorder_network == Some(network) {
             self.recorder_network = None;
         }
+    }
+
+    /// The server repeats the model state of the recorder a moment after the
+    /// tick, so the repeated state is older than the known one.
+    fn repeats_tick_state(&self, network: u64, t_ms: u64) -> bool {
+        self.recorder_network == Some(network)
+            && self
+                .tick_state_ms
+                .is_some_and(|tick| t_ms.saturating_sub(tick) <= TICK_STATE_MS)
     }
 
     pub(super) fn set(&mut self, network: u64) {
@@ -290,13 +308,14 @@ impl Normalizer {
             inventory: InventoryRoles::default(),
             gaps: GapLog::default(),
             unbound_ticks: 0,
+            lost_signals: 0,
         }
     }
 
     /// Normalize one observation, sending its events to `sink`.
     ///
     /// The world advances identically for every sink; each sink keeps what it
-    /// needs. Live position and tick samples on spawned entities emit a
+    /// needs. Live position, tick, and model state samples on spawned entities emit a
     /// compact transform patch instead of a full event.
     ///
     /// # Errors
@@ -318,6 +337,15 @@ impl Normalizer {
             ObservationBody::Convar(payload) => self.emit_convar(&ctx, payload, sink)?,
             ObservationBody::Flags(payload) => self.emit_flags(&ctx, &payload, sink)?,
             ObservationBody::Sync(payload) => self.emit_sync(&ctx, &payload, sink)?,
+            ObservationBody::Signal { network, payload } => {
+                self.emit_signal(&ctx, network.get(), payload, sink)?;
+            }
+            ObservationBody::ModelState { network, state } => {
+                self.reduce_model_state(&ctx, network.get(), state, sink)?;
+            }
+            ObservationBody::Emote { network, change } => {
+                self.reduce_emote(&ctx, network.get(), change, sink)?;
+            }
             ObservationBody::Group(payload) => self.emit_group(&ctx, &payload, sink)?,
             ObservationBody::Token(payload) => self.emit_token(&ctx, &payload, sink)?,
             ObservationBody::Voice(payload) => self.emit_voice(&ctx, payload, sink)?,
@@ -358,6 +386,9 @@ impl Normalizer {
             }
             return Ok(());
         };
+        if tick.model_state.is_some() {
+            self.recorder.tick_state_ms = Some(ctx.t_ms);
+        }
         if let Some(key) = self.world.networks().get(&network).copied() {
             let set = self.live_tick_set(network, key, tick);
             self.emit_live_patch(ctx, key, set, sink)?;
@@ -383,6 +414,71 @@ impl Normalizer {
             self.observe_entity_state(ctx, network, supplied, Vec::new(), None, sink)?;
         }
         Ok(())
+    }
+
+    fn reduce_model_state(
+        &mut self,
+        ctx: &ObservationContext,
+        network: u64,
+        state: ModelStateComponent,
+        sink: &mut impl Sink,
+    ) -> Result<(), ContractError> {
+        if self.recorder.repeats_tick_state(network, ctx.t_ms) {
+            return Ok(());
+        }
+        if let Some(key) = self.world.networks().get(&network).copied() {
+            let set = self.live_model_state_set(network, key, state);
+            self.emit_live_patch(ctx, key, set, sink)?;
+        } else {
+            let supplied = PartialComponents {
+                model_state: Some(state),
+                ..PartialComponents::default()
+            };
+            self.observe_entity_state(ctx, network, supplied, Vec::new(), None, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Apply an emote RPC. One without its player shows nothing: a looped emote
+    /// comes again with the player.
+    fn reduce_emote(
+        &mut self,
+        ctx: &ObservationContext,
+        network: u64,
+        change: EmoteChange,
+        sink: &mut impl Sink,
+    ) -> Result<(), ContractError> {
+        let Some(key) = self.world.networks().get(&network).copied() else {
+            return Ok(());
+        };
+        let known = self.world.entities().get(&key);
+        let known = known.and_then(|map| map.emote.clone());
+        let next = match (change, known) {
+            (EmoteChange::Start(id), _) => EmoteComponent {
+                id,
+                start_ms: ctx.t_ms,
+                rps: None,
+            },
+            (EmoteChange::Rps { hand, outcome }, Some(known)) => EmoteComponent {
+                rps: Some(RpsResult {
+                    t_ms: ctx.t_ms,
+                    hand,
+                    outcome,
+                }),
+                ..known
+            },
+            (EmoteChange::Cancel, Some(_)) => {
+                let clear = vec![ComponentName::Emote];
+                return self.emit_patch(ctx, key, ComponentMap::default(), clear, sink);
+            }
+            // The game also cancels emotes that have ended.
+            (_, None) => return Ok(()),
+        };
+        let set = ComponentMap {
+            emote: Some(next),
+            ..ComponentMap::default()
+        };
+        self.emit_patch(ctx, key, set, Vec::new(), sink)
     }
 
     fn emit_live_patch(
@@ -428,13 +524,20 @@ impl Normalizer {
 
     /// Rejection notes that the gaps and events do not carry.
     pub(crate) fn warning_diagnostics(&self) -> Vec<String> {
-        if self.unbound_ticks == 0 {
-            return Vec::new();
+        let mut notes = Vec::new();
+        if self.unbound_ticks > 0 {
+            notes.push(format!(
+                "{} tick(s) dropped while no recorder network was bound.",
+                self.unbound_ticks
+            ));
         }
-        vec![format!(
-            "{} tick(s) dropped while no recorder network was bound.",
-            self.unbound_ticks
-        )]
+        if self.lost_signals > 0 {
+            notes.push(format!(
+                "{} signal(s) dropped because their entity is not in the world.",
+                self.lost_signals
+            ));
+        }
+        notes
     }
 
     /// Borrow the current visible world state.

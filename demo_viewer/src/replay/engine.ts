@@ -1,15 +1,15 @@
-import type { ActivityEvent, AdvanceDelta, ChatEvent, EntityState, EngineTiming, PoseEndpoint, ReplayEvent, ReplayState, Snapshot, TimelineEntryIndex, Transform } from './types.ts';
+import type { ActivityEvent, AdvanceDelta, ChatEvent, EntityState, EngineTiming, PoseEndpoint, ReplayEvent, ReplayState, SignalEvent, Snapshot, TimelineEntryIndex } from './types.ts';
 import type { ReplaySource } from './source.ts';
 import { integer, requireValue } from './checks.ts';
-import { CHECKPOINT_INTERVAL_MS } from './limits.ts';
+import { EFFECT_LOOKBACK_MS, EffectCollector, type BrokenEntities } from './effects.ts';
+import { CHECKPOINT_INTERVAL_MS, LOG_WINDOW } from './limits.ts';
 import { POSE_LOOKAHEAD_MS, POSE_NEIGHBOUR_MS } from './pose.ts';
 import { PoseWindow } from './poseWindow.ts';
-import { applyEvent, commitState, copyState, emptyState, knownReferences, recordSample, workingState } from './reducer.ts';
+import { applyEvent, changesEntity, commitState, copyState, emptyState, knownReferences, recordSample, workingState } from './reducer.ts';
+import { limitSignals, SIGNAL_LOOKBACK_MS } from './signals.ts';
 import { sameValue } from '../utils.ts';
 import { yieldControl } from './yield.ts';
 
-/** Bounded retained chat and activity window. */
-const LOG_WINDOW = 100;
 /** How far ahead of the playhead (ms) the engine keeps decode-look-ahead warm
  * across event entries. */
 export const PREFETCH_AHEAD_MS = 10_000;
@@ -28,7 +28,7 @@ const APPLY_YIELD_EVENTS = 2_048;
 // Only one validated checkpoint, current state, and decoded entries (bounded
 // cache) are retained. Playback advances contiguously across 30 s checkpoint
 // buckets; a non-forward move and a seek across a bucket restore a checkpoint.
-// Long seeks yield to the worker message queue so a cancel can abort them.
+// Long seeks yield to the worker message queue so a newer request can abort them.
 export class ReplayEngine {
   private archive: ReplaySource;
   private checkpointId = 0;
@@ -39,6 +39,7 @@ export class ReplayEngine {
   private chatSeq = -1;
   private activityCache: ActivityEvent[] = [];
   private activitySeq = -1;
+  private readonly broken: BrokenEntities = new Map();
   private readonly advanceCap: number;
   private readonly poses: PoseWindow;
   private timingEnabled = false;
@@ -111,7 +112,7 @@ export class ReplayEngine {
     return Math.min(Math.floor(target / CHECKPOINT_INTERVAL_MS), this.archive.manifest.checkpoints.length - 1);
   }
   /** Apply events through `target` (up to `limit`); true when truncated. */
-  private async applyEvents(state: ReplayState, target: number, signal: AbortSignal, limit: number, changed?: Set<string>, removed?: Set<string>): Promise<boolean> {
+  private async applyEvents(state: ReplayState, target: number, signal: AbortSignal, limit: number, effects: EffectCollector, changed?: Set<string>, removed?: Set<string>, signals?: SignalEvent[]): Promise<boolean> {
     const events = this.archive.manifest.events;
     let applied = 0, sinceYield = 0;
     for (let position = this.indexAfter(events, state.afterSeq); position < events.length; position++) {
@@ -123,14 +124,15 @@ export class ReplayEngine {
         if (event.seq <= state.afterSeq) continue;
         if (event.tMs > target) break;
         if (applied >= limit) return true;
-        // A long seek must let a queued cancel run before it finishes.
+        // A long seek must let a newer request in before it finishes.
         if (++sinceYield >= APPLY_YIELD_EVENTS) {
           sinceYield = 0;
           signal.throwIfAborted();
           await yieldControl();
           signal.throwIfAborted();
         }
-        const key = 'entity' in event ? event.entity : null;
+        if (event.kind === 'signal.event') signals?.push(event);
+        const key = changesEntity(event) ? event.entity : null;
         if (key && event.kind === 'entity.remove') {
           changed?.delete(key);
           removed?.add(key);
@@ -138,11 +140,13 @@ export class ReplayEngine {
           changed?.add(key);
           removed?.delete(key);
         }
+        effects.readBefore(event, state);
         try {
           applyEvent(state, event);
         } catch (error) {
           throw new Error(`${index.path}:${event.seq}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         }
+        effects.read(event, state);
         applied++;
       }
     }
@@ -197,15 +201,12 @@ export class ReplayEngine {
     // All active keys must be loaded before references can be checked. Missing
     // pre-checkpoint lifetimes are unknown, not proof of an invalid reference.
     for (const row of rows) knownReferences(restored, row.components);
-    const samples = new Map<string, Transform>();
     for (const index of this.archive.manifest.events) {
       if (index.lastTMs < cp.tMs - SAMPLE_LOOKBACK_MS) continue;
       if (index.firstTMs > cp.tMs || index.firstSeq > cp.afterSeq) break;
       for (const event of await this.archive.events(index, signal)) {
-        if (event.tMs < cp.tMs - SAMPLE_LOOKBACK_MS || event.seq > cp.afterSeq || !('entity' in event) || !restored.entities.has(event.entity)) continue;
-        recordSample(restored, event, samples.get(event.entity));
-        const sample = event.kind === 'entity.spawn' ? event.components.transform : event.kind === 'entity.patch' ? event.set.transform : undefined;
-        if (sample) samples.set(event.entity, sample);
+        if (event.tMs < cp.tMs - SAMPLE_LOOKBACK_MS || event.seq > cp.afterSeq || !changesEntity(event) || !restored.entities.has(event.entity)) continue;
+        recordSample(restored, event);
       }
     }
     signal.throwIfAborted();
@@ -273,6 +274,30 @@ export class ReplayEngine {
   private activityForward(target: number, signal: AbortSignal): Promise<{ events: ActivityEvent[]; seq: number }> {
     return this.forwardWindow(this.archive.manifest.aux.activity, this.activityCache, this.activitySeq, target, signal, (index, request) => this.archive.activity(index, request), LOG_WINDOW);
   }
+  /** The effects of the last moments before `target`. Those that `state` includes
+   * already get their place from it; the caller adds the later ones. */
+  private async recentEffects(state: ReplayState, target: number, signal: AbortSignal): Promise<EffectCollector> {
+    const from = target - EFFECT_LOOKBACK_MS, effects = new EffectCollector(this.broken, from);
+    for (const index of this.archive.manifest.events) {
+      if (index.lastTMs <= from) continue;
+      if (index.firstSeq > state.afterSeq) break;
+      for (const event of await this.archive.events(index, signal)) if (event.seq <= state.afterSeq) effects.readAgain(event, state);
+    }
+    return effects;
+  }
+  /** The signals of the last moments before `target` that `state` includes and
+   * that come after event `afterSeq`. */
+  private async recentSignals(state: ReplayState, target: number, afterSeq: number, signal: AbortSignal): Promise<SignalEvent[]> {
+    const from = target - SIGNAL_LOOKBACK_MS, rows: SignalEvent[] = [];
+    for (const index of this.archive.manifest.events) {
+      if (index.lastTMs <= from || index.lastSeq <= afterSeq) continue;
+      if (index.firstSeq > state.afterSeq) break;
+      for (const event of await this.archive.events(index, signal)) {
+        if (event.kind === 'signal.event' && event.tMs > from && event.seq > afterSeq && event.seq <= state.afterSeq) rows.push(event);
+      }
+    }
+    return limitSignals(rows);
+  }
   async seek(target: number, signal = new AbortController().signal): Promise<Snapshot> {
     integer(0, this.archive.manifest.durationMs)(target);
     signal.throwIfAborted();
@@ -284,13 +309,15 @@ export class ReplayEngine {
     if (target >= this.currentTarget && this.currentTarget >= 0 && this.bucket(this.currentTarget) === id && this.checkpointId === id) state = copyState(this.current);
     else state = await this.restoreCheckpoint(id, signal);
     this.hit('checkpointMs');
-    await this.applyEvents(state, target, signal, Number.MAX_SAFE_INTEGER);
+    const effects = await this.recentEffects(state, target, signal);
+    await this.applyEvents(state, target, signal, Number.MAX_SAFE_INTEGER, effects);
     this.hit('reduceMs');
     const chat = await this.chat(target, signal);
     this.hit('chatMs');
     const endpoints = await this.poses.at(state, target, signal);
     this.hit('endpointsMs');
     const activityRows = await this.activityBackward(target, signal);
+    const signals = await this.recentSignals(state, target, -1, signal);
     this.hit('activityMs');
     signal.throwIfAborted();
     this.current = state;
@@ -300,7 +327,7 @@ export class ReplayEngine {
     this.activityCache = activityRows;
     this.activitySeq = activityRows.at(-1)?.seq ?? -1;
     this.prefetchAhead(target);
-    return { tMs: target, afterSeq: state.afterSeq, entities: [...state.entities.values()], chat, endpoints, activity: this.activityCache };
+    return { tMs: target, afterSeq: state.afterSeq, entities: [...state.entities.values()], chat, endpoints, activity: this.activityCache, effects: effects.take(), signals };
   }
   async advance(target: number, signal = new AbortController().signal, speed = 1): Promise<AdvanceDelta> {
     integer(0, this.archive.manifest.durationMs)(target);
@@ -315,7 +342,8 @@ export class ReplayEngine {
         this.start();
         const state = await this.restoreCheckpoint(targetId, signal);
         this.hit('checkpointMs');
-        const truncated = await this.applyEvents(state, target, signal, this.advanceCap);
+        const effects = await this.recentEffects(state, target, signal);
+        const truncated = await this.applyEvents(state, target, signal, this.advanceCap, effects);
         this.hit('reduceMs');
         const reached = truncated ? state.tMs : target;
         const chat = await this.chat(reached, signal);
@@ -328,6 +356,7 @@ export class ReplayEngine {
         for (const key of this.current.entities.keys()) if (!state.entities.has(key)) removedKeys.push(key);
         const endpoints: PoseEndpoint[] = [];
         const activityRows = await this.activityBackward(reached, signal);
+        const signals = await this.recentSignals(state, reached, this.current.afterSeq, signal);
         this.hit('activityMs');
         signal.throwIfAborted();
         this.current = state;
@@ -337,14 +366,14 @@ export class ReplayEngine {
         this.activityCache = activityRows;
         this.activitySeq = activityRows.at(-1)?.seq ?? -1;
         this.prefetchAhead(target, true, speed);
-        return { tMs: reached, afterSeq: state.afterSeq, changed: changedRows, removed: removedKeys, chat, endpoints, activity: this.activityCache };
+        return { tMs: reached, afterSeq: state.afterSeq, changed: changedRows, removed: removedKeys, chat, endpoints, activity: this.activityCache, effects: effects.take(), signals };
       }
     }
     this.start();
     // The working view stages every write against the committed state; a thrown
     // abort (or any error) discards it and leaves the committed state unchanged.
-    const next = workingState(this.current), changed = new Set<string>(), removed = new Set<string>();
-    const truncated = await this.applyEvents(next.view, target, signal, this.advanceCap, changed, removed);
+    const next = workingState(this.current), changed = new Set<string>(), removed = new Set<string>(), effects = new EffectCollector(this.broken), signals: SignalEvent[] = [];
+    const truncated = await this.applyEvents(next.view, target, signal, this.advanceCap, effects, changed, removed, signals);
     this.hit('reduceMs');
     const reached = truncated ? next.view.tMs : target;
     const chat = await this.chatForward(reached, signal);
@@ -367,6 +396,6 @@ export class ReplayEngine {
     }
     const removedKeys = [...removed].filter(key => !next.view.entities.has(key));
     this.prefetchAhead(target, false, speed);
-    return { tMs: reached, afterSeq: next.view.afterSeq, changed: changedRows, removed: removedKeys, chat: chat.events, endpoints, activity: this.activityCache };
+    return { tMs: reached, afterSeq: next.view.afterSeq, changed: changedRows, removed: removedKeys, chat: chat.events, endpoints, activity: this.activityCache, effects: effects.take(), signals: limitSignals(signals) };
   }
 }

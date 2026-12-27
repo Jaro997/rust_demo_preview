@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::live::LiveSessions;
 use crate::live::tests::empty_demo;
+use crate::state::Recording;
 use crate::viewer_server::{ViewerLog, ViewerServer};
 
 struct Site {
@@ -143,12 +144,56 @@ fn a_demo_opens_by_name_and_by_upload() {
         for missing in [
             "events?from=0&to=0",
             "terrain/heights",
+            "terrain/ground",
             "checkpoint?base=0",
             "other",
         ] {
             assert_eq!(site.get(&format!("{path}/{missing}")).0, 404, "{missing}");
         }
     }
+}
+
+#[test]
+fn a_chosen_file_opens_by_its_name_only() {
+    let site = site();
+    let (status, _) = site.post("/api/live?demo=secret.dem", b"");
+    assert_eq!(status, 404, "not in the folders");
+    let chosen = site.root.path().join("secret.dem");
+    site.sessions.set_opened(Some(chosen.clone()));
+    let (status, _) = site.post("/api/live?demo=secret.dem", b"");
+    assert_eq!(status, 200);
+    let path = chosen.to_string_lossy().replace('\\', "/");
+    let (status, _) = site.post(&format!("/api/live?demo={path}"), b"");
+    assert_eq!(status, 404, "a path is no name");
+    let (_, demos) = site.get("/api/demos");
+    assert!(!String::from_utf8_lossy(&demos).contains("secret"));
+    site.sessions.set_opened(None);
+    assert_eq!(site.post("/api/live?demo=secret.dem", b"").0, 404);
+}
+
+#[test]
+fn the_overview_of_a_demo_is_there_once_it_was_read() {
+    let site = site();
+    let details = site.root.path().join("details.json");
+    let recording = Recording::with_details(details.clone());
+    let names = ["a b.dem", "a b.rustpack"].map(|name| (name.to_owned(), recording.clone()));
+    site.sessions.set_recordings(names.into());
+    let status = |target: &str| site.get(target).0;
+    assert_eq!(status("/api/overview?demo=a%20b.dem"), 404, "not read yet");
+    std::fs::write(
+        &details,
+        br#"{"players":3,"events":{"stepMs":10000,"raidTimeline":[0,4]}}"#,
+    )
+    .expect("details");
+    for name in ["a%20b.dem", "a%20b.rustpack"] {
+        let (status, body) = site.get(&format!("/api/overview?demo={name}"));
+        assert_eq!(status, 200);
+        let events: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(events["raidTimeline"][1], 4);
+        assert_eq!(events["players"], Value::Null);
+    }
+    assert_eq!(status("/api/overview?demo=secret.dem"), 404);
+    assert_eq!(status("/api/overview"), 404);
 }
 
 #[test]

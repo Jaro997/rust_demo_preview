@@ -233,6 +233,9 @@ pub(crate) struct TerrainIndex {
     pub(crate) heights: ArchiveEntry,
     /// Terrain surface entry.
     pub(crate) surface: ArchiveEntry,
+    /// Terrain ground entry. Archives from before it do not have the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ground: Option<ArchiveEntry>,
 }
 
 /// Terrain metadata facts.

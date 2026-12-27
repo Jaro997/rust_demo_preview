@@ -238,6 +238,23 @@ impl Normalizer {
         )
     }
 
+    /// Computes the component set for a new model state of a spawned player.
+    pub(super) fn live_model_state_set(
+        &mut self,
+        network: u64,
+        key: EntityKey,
+        state: ModelStateComponent,
+    ) -> ComponentMap {
+        self.live_set(
+            network,
+            key,
+            SampleKind::Entity,
+            None,
+            Some(state),
+            ParentUpdate::None,
+        )
+    }
+
     /// The one merge-and-emit rule for live samples.
     fn live_set(
         &mut self,

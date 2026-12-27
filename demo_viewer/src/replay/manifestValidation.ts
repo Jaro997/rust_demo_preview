@@ -51,7 +51,7 @@ export function validateManifest(value: unknown, manifestBytes = 0): asserts val
     map: object({ name: nText, sizeMetres: nullable(u32), seed: nullable(u32), checksum: nText }),
     events: list(timeline), checkpoints: list(object({ tMs: safe, afterSeq: integer(-1), entities: integer(0, MAX_ACTIVE_ENTITIES), entries: list(entry) })),
     aux: object({ players: entry, chat: list(timeline), stats: list(timeline), activity: list(timeline) }),
-    terrain: nullable(object({ metadata: entry, heights: entry, surface: entry })),
+    terrain: nullable(object({ metadata: entry, heights: entry, surface: entry, ground: entry }, ['ground'])),
     decor: list(decorPlacement),
     requiredAssets: list(object({ prefabId: u32, grade: nullable(i32), skinId: nullable(id()), modelId: nullable(id()) })),
     coverage: object({ packets: list(object({ rawType: integer(0, 255), count: safe, status: literal('supported', 'partial', 'unknown') })), unknownPrefabIds: list(u32), unsupportedFields: list(text), gaps: list(object({ kind: literal('healthSentinel', 'parentLocalSpace', 'metabolism', 'tickParent', 'positionWithParent', 'ownershipMissing', 'recorderBinding', 'inventoryBinding', 'inventoryConflict', 'decodeFailure'), fromMs: safe, toMs: safe, detail: text })), warnings: list(text) }),
@@ -116,7 +116,8 @@ export function validateManifest(value: unknown, manifestBytes = 0): asserts val
     add(m.terrain.metadata, 'terrain/metadata.json');
     add(m.terrain.heights, 'terrain/heights.bin');
     add(m.terrain.surface, 'terrain/surface.png');
-    requireValue(m.terrain.metadata.records === 1 && m.terrain.heights.records === 0 && m.terrain.surface.records === 0, 'Invalid terrain record counts');
+    if (m.terrain.ground) add(m.terrain.ground, 'terrain/ground.bin');
+    requireValue(m.terrain.metadata.records === 1 && m.terrain.heights.records === 0 && m.terrain.surface.records === 0 && !m.terrain.ground?.records, 'Invalid terrain record counts');
   }
   const unique = (items: unknown[]) => requireValue(new Set(items.map(x => JSON.stringify(x))).size === items.length, 'Duplicate catalog value');
   unique(m.requiredAssets.map(asset => [asset.prefabId, asset.grade, asset.skinId, asset.modelId]));

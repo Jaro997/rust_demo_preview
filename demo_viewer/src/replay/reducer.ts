@@ -1,13 +1,12 @@
-import type { Components, EntityState, ReplayEvent, ReplayState, RowMap, Transform } from './types.ts';
+import type { Components, EntityState, PatchEvent, RemoveEvent, ReplayEvent, ReplayState, RowMap, SpawnEvent } from './types.ts';
 import { requireValue } from './checks.ts';
-import type { PoseSample } from './pose.ts';
 import { referenceEntries } from './validation.ts';
 
 export function emptyState(): ReplayState {
-  return { tMs: 0, afterSeq: -1, entities: new Map(), generations: new Map(), sampleTimes: new Map(), previousSamples: new Map(), restored: false };
+  return { tMs: 0, afterSeq: -1, entities: new Map(), generations: new Map(), sampleTimes: new Map(), restored: false };
 }
 export function copyState(state: ReplayState): ReplayState {
-  return { ...state, entities: new Map(state.entities), generations: new Map(state.generations), sampleTimes: new Map(state.sampleTimes), previousSamples: new Map(state.previousSamples) };
+  return { ...state, entities: new Map(state.entities), generations: new Map(state.generations), sampleTimes: new Map(state.sampleTimes) };
 }
 /** Copy-on-write view of a Map for one playback transaction. Only the operations
  * the reducer uses are provided, so a caller can never reach an unimplemented
@@ -67,14 +66,12 @@ interface WorkingState {
   entities: OverlayMap<string, EntityState>;
   generations: OverlayMap<string, number>;
   sampleTimes: OverlayMap<string, number>;
-  previousSamples: OverlayMap<string, PoseSample>;
 }
 export function workingState(base: ReplayState): WorkingState {
   const entities = new OverlayMap(base.entities);
   const generations = new OverlayMap(base.generations);
   const sampleTimes = new OverlayMap(base.sampleTimes);
-  const previousSamples = new OverlayMap(base.previousSamples);
-  return { view: { tMs: base.tMs, afterSeq: base.afterSeq, entities, generations, sampleTimes, previousSamples, restored: base.restored }, entities, generations, sampleTimes, previousSamples };
+  return { view: { tMs: base.tMs, afterSeq: base.afterSeq, entities, generations, sampleTimes, restored: base.restored }, entities, generations, sampleTimes };
 }
 export function commitState(base: ReplayState, working: WorkingState): void {
   base.tMs = working.view.tMs;
@@ -82,7 +79,6 @@ export function commitState(base: ReplayState, working: WorkingState): void {
   working.entities.commit();
   working.generations.commit();
   working.sampleTimes.commit();
-  working.previousSamples.commit();
 }
 /** True when an event invalidates the recorded transform sample time. */
 export function invalidatesTransform(event: ReplayEvent): boolean {
@@ -101,24 +97,17 @@ export function knownReferences(state: ReplayState, components: Components, spaw
     requireValue(key === spawning || (known === undefined && state.restored) || Number(generation) <= (known ?? -1), 'Reference points to an unknown or future lifetime');
   }
 }
-/** Note when a transform was recorded and which one it replaced. */
-export function recordSample(state: ReplayState, event: Extract<ReplayEvent, { entity: string }>, before: Transform | undefined): void {
-  const { entity } = event;
-  if (invalidatesTransform(event)) {
-    state.sampleTimes.delete(entity);
-    state.previousSamples.delete(entity);
-  }
-  if (!setsTransform(event)) return;
-  const tMs = state.sampleTimes.get(entity);
-  // Two samples of one moment are one sample; the older neighbour stays.
-  if (tMs !== event.tMs) {
-    if (before && tMs !== undefined) state.previousSamples.set(entity, { tMs, transform: before });
-    else state.previousSamples.delete(entity);
-  }
-  state.sampleTimes.set(entity, event.tMs);
+/** True for the events that change an entity. A signal names one, too, but it
+ * changes nothing. */
+export function changesEntity(event: ReplayEvent): event is SpawnEvent | PatchEvent | RemoveEvent {
+  return event.kind === 'entity.patch' || event.kind === 'entity.spawn' || event.kind === 'entity.remove';
+}
+/** Note when a transform was recorded. */
+export function recordSample(state: ReplayState, event: SpawnEvent | PatchEvent | RemoveEvent): void {
+  if (setsTransform(event)) state.sampleTimes.set(event.entity, event.tMs);
+  else if (invalidatesTransform(event)) state.sampleTimes.delete(event.entity);
 }
 export function applyEvent(state: ReplayState, event: ReplayEvent): void {
-  const before = 'entity' in event ? state.entities.get(event.entity)?.components.transform : undefined;
   requireValue(event.seq === state.afterSeq + 1 && event.tMs >= state.tMs, 'Event sequence/time regression or gap');
   if (event.kind === 'entity.spawn') {
     const [network, generation] = event.entity.split(':');
@@ -136,8 +125,10 @@ export function applyEvent(state: ReplayState, event: ReplayEvent): void {
     state.entities.set(event.entity, { entity: event.entity, components });
   } else if (event.kind === 'entity.remove') {
     requireValue(state.entities.delete(event.entity), 'Removal requires active lifetime');
+  } else if (event.kind === 'signal.event') {
+    requireValue(state.entities.has(event.entity) && (event.player === null || state.entities.has(event.player)), 'Signal requires active lifetimes');
   }
-  if ('entity' in event) recordSample(state, event, before);
+  if (changesEntity(event)) recordSample(state, event);
   state.afterSeq = event.seq;
   state.tMs = event.tMs;
 }

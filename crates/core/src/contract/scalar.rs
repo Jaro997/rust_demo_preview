@@ -411,7 +411,6 @@ impl F32 {
     }
 
     /// Numeric value.
-    #[cfg(test)]
     pub(crate) fn get(self) -> f32 {
         self.0
     }

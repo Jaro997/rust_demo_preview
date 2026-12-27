@@ -4,10 +4,11 @@
 
 import { useCallback, useSyncExternalStore } from 'react';
 import type { ActivityEvent, ChatEvent, EntityState, Manifest, PlayerCatalog, Snapshot } from '../replay/types.ts';
-import type { PlayerLabelToggles, SceneVisual, ViewToggles } from '../viewTypes.ts';
-import type { TimeMode } from '../utils.ts';
+import type { Hand } from './hand.ts';
+import type { DemoOverview } from './overview.ts';
 import type { RosterKind } from './players.ts';
-import type { Phase } from './playback.ts';
+import { DEFAULT_SPEED, type Phase } from './playback.ts';
+import { defaultSettings, type ViewerSettings } from './settings.ts';
 
 export interface TooltipState {
   cx: number;
@@ -17,18 +18,24 @@ export interface TooltipState {
   id: string;
 }
 
-/** Roster group a scene-label click asks the roster to open. */
-export type OpenGroup = 'npcs' | 'others' | `clan:${string}`;
+/** `free` flies, `follow` circles a player, `eyes` looks through a player's eyes. */
+export type CameraMode = 'free' | 'follow' | 'eyes';
 
-export function clanGroup(clan: string): OpenGroup {
-  return `clan:${clan}`;
+/** The open menu of one player. */
+export interface PlayerMenuState {
+  kind: 'player';
+  x: number;
+  y: number;
+  steamId: string;
 }
+
+/** The menu at a point of the page: of a player, of the picture, or of a clan. */
+export type OpenMenu = PlayerMenuState | { kind: 'scene'; x: number; y: number } | { kind: 'clan'; x: number; y: number; clanId: string };
 
 export interface UiState {
   phase: Phase;
+  /** Why the replay is not ready; shown on the welcome card. */
   statusMessage: string;
-  /** Phase the status line belongs to; null after an export or other one-off message. */
-  statusPhase: Phase | null;
   manifest: Manifest | null;
   fileName: string;
   recorderId: string | null;
@@ -36,86 +43,67 @@ export interface UiState {
   kinds: ReadonlyMap<string, RosterKind>;
   snapshot: Snapshot | null;
   active: ReadonlyMap<string, EntityState>;
-  /** Content-stable feed slices: replaced only when rows change (see show). */
+  /** Newest chat lines up to now. Replaced only when rows change (see show). */
   chat: readonly ChatEvent[];
+  /** Player events of the whole demo, as far as it is read. */
   activity: readonly ActivityEvent[];
+  /** The demo is still being read, so more events can follow. */
+  reading: boolean;
+  /** Explosions of the whole demo, or null as long as nobody knows them. */
+  overview: DemoOverview | null;
+  /** Last known clan of the recorder. */
+  recorderClan: string | null;
+  /** The first picture with the recorder is there, so the loading card can go. */
+  pictured: boolean;
+  /** The recording has just begun and nobody is there yet. */
+  starting: boolean;
+  playing: boolean;
+  speed: number;
+  /** The last seconds run once more, slowly. */
+  slowReplay: boolean;
   durationMs: number;
   currentMs: number;
-  /** Track playhead override written by a committed time edit; the next
-   * presented frame replaces it with the authoritative cursor. */
-  paintMs: number | null;
-  entityCount: number;
-  buildingCount: number;
-  playerCount: number;
+  /** Target of a jump whose picture is not there yet. */
+  targetMs: number | null;
   warnings: readonly string[];
-  fps: number | '—';
-  frameMs: string;
-  activityTouched: boolean;
+  /** Player whose card is open. */
   selectedSteamId: string | null;
-  inspectorSteamId: string | null;
-  inspectorMainOpen: boolean;
-  selectionTick: number;
-  following: boolean;
-  followName: string;
-  /** Following a player that has no live entity at the moment (a respawn wait). */
-  followWaiting: boolean;
-  infoCollapsed: boolean;
-  helpVisible: boolean;
+  mode: CameraMode;
+  /** Player that the camera follows, or followed last. */
+  targetSteamId: string | null;
+  /** The followed player has no live entity at the moment. */
+  targetWaiting: boolean;
+  /** Who has the mouse: the arrow, a held button, or the camera. */
+  hand: Hand;
+  /** Player view: the user turned the camera away from the recorded direction. */
+  looking: boolean;
+  menu: OpenMenu | null;
+  /** The clean picture: nothing over the scene. */
   uiHidden: boolean;
-  editingTime: boolean;
-  editingCam: boolean;
-  timeMode: TimeMode;
-  view: ViewToggles;
-  playerLabels: PlayerLabelToggles;
-  playerSearch: string;
+  /** The clean picture shows names and squares all the same. */
+  cleanInfo: boolean;
+  /** Players who fired in the last moment. Replaced only when it changes. */
+  shooting: ReadonlySet<string>;
+  /** Own names for clans, by clan ID. */
+  clanNames: ReadonlyMap<string, string>;
+  /** First member of each clan that the demo showed, by clan ID. It stays for the demo. */
+  clanFirst: ReadonlyMap<string, string>;
+  settings: ViewerSettings;
+  /** The files of the installed game are there. Without them some settings do nothing. */
+  gameFiles: boolean;
   exportActivityBusy: boolean;
   exportActivityUnavailable: boolean;
   tip: TooltipState | null;
   /** Mounted-entity short-name resolver (wired from the scene asset catalog). */
   prefabName: (prefabId: number) => string | null;
-  /** Live scene visual rows (wired from the scene; renderer-space positions). */
-  visuals: () => readonly SceneVisual[] | undefined;
-  /** Clan focused on demo load (recorder's clan); null = default behavior.
-   * '__none__' collapses all clans (recorder has no clan or is absent). */
-  rosterFocusClan: string | null;
-  /** fileName the roster focus was applied for ('' = none yet). */
-  rosterFocusFile: string;
-  /** Player group to force open after a scene-label click; null = none requested. */
-  openGroup: OpenGroup | null;
-  /** Bumps every time openGroup is requested so the roster remounts open. */
-  openGroupTick: number;
-}
-
-function viewToggles(): ViewToggles {
-  return {
-    clan: true,
-    labels: false,
-    viewLines: true,
-    showWiresPipes: false,
-    showPlayers: true,
-    showBuildings: true,
-    showDoors: true,
-    showDeployables: true,
-    showPrefabs: true,
-    earlyBases: true,
-    overlayPlayers: false,
-    terrainMesh: true,
-    terrainWireframe: false,
-    terrainTexture: true,
-    simplifyFar: true,
-    smoothMovement: true,
-  };
-}
-
-function playerLabelToggles(): PlayerLabelToggles {
-  return { showPlayerLabels: true, playerGear: false, playerBelt: false };
+  /** fileName the start camera was set for ('' = none yet). */
+  startedFile: string;
 }
 
 export function initialUiState(): UiState {
   return {
     phase: 'open',
     statusMessage: '',
-    statusPhase: null,
     manifest: null,
     fileName: '',
     recorderId: null,
@@ -125,41 +113,37 @@ export function initialUiState(): UiState {
     active: new Map(),
     chat: [],
     activity: [],
+    reading: true,
+    overview: null,
+    recorderClan: null,
+    pictured: false,
+    starting: false,
+    playing: false,
+    speed: DEFAULT_SPEED,
+    slowReplay: false,
     durationMs: 0,
     currentMs: 0,
-    paintMs: null,
-    entityCount: 0,
-    buildingCount: 0,
-    playerCount: 0,
+    targetMs: null,
     warnings: [],
-    fps: '—',
-    frameMs: '(—)',
-    activityTouched: false,
     selectedSteamId: null,
-    inspectorSteamId: null,
-    inspectorMainOpen: false,
-    selectionTick: 0,
-    following: false,
-    followName: '',
-    followWaiting: false,
-    infoCollapsed: false,
-    helpVisible: false,
+    mode: 'free',
+    targetSteamId: null,
+    targetWaiting: false,
+    hand: 'cursor',
+    looking: false,
+    menu: null,
     uiHidden: false,
-    editingTime: false,
-    editingCam: false,
-    timeMode: 'seconds',
-    view: viewToggles(),
-    playerLabels: playerLabelToggles(),
-    playerSearch: '',
+    cleanInfo: false,
+    shooting: new Set(),
+    clanNames: new Map(),
+    clanFirst: new Map(),
+    settings: defaultSettings(),
+    gameFiles: true,
     exportActivityBusy: false,
     exportActivityUnavailable: true,
     tip: null,
     prefabName: () => null,
-    visuals: () => undefined,
-    rosterFocusClan: null,
-    rosterFocusFile: '',
-    openGroup: null,
-    openGroupTick: 0,
+    startedFile: '',
   };
 }
 
